@@ -1,0 +1,10 @@
+{
+  "expo": {
+    "name": "Gym Mate Trainee",
+    "slug": "gym-mate-trainee",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "ios": { "bundleIdentifier": "com.gymmate.trainee" },
+    "android": { "package": "com.gymmate.trainee" }
+  }
+}

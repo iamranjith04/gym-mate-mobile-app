@@ -1,0 +1,10 @@
+{
+  "expo": {
+    "name": "Gym Mate Trainer",
+    "slug": "gym-mate-trainer",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "ios": { "bundleIdentifier": "com.gymmate.trainer" },
+    "android": { "package": "com.gymmate.trainer" }
+  }
+}

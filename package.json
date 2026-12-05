@@ -1,0 +1,11 @@
+{
+  "name": "gym-mate",
+  "private": true,
+  "workspaces": ["mobile/trainer", "mobile/trainee"],
+  "scripts": {
+    "trainer": "npm run start -w @gym-mate/trainer",
+    "trainee": "npm run start -w @gym-mate/trainee",
+    "build:trainer": "npm run export -w @gym-mate/trainer",
+    "build:trainee": "npm run export -w @gym-mate/trainee"
+  }
+}
