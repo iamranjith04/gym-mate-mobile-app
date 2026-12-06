@@ -54,11 +54,15 @@ Use the local HTTP setup with test data. Use an HTTPS API and a managed onboardi
 6. Sign in as the trainee in Gym Mate Trainee. The daily plan starts on the device's local date. Mark completed items and log weight or a progress note.
 7. In the Trainer app, refresh the trainee's history to see their completion and progress.
 
-Owners can publish trainer recruitment and membership listings and review applications or requests. Trainers can manage private reusable templates and assign a copied schedule to a trainee. Each date still supports one legacy workout and diet plan and one progress entry. Sign-in lasts until app restart, sign-out, or server session expiry.
+Gyms store a searchable address and map point. Trainees can find gyms by radius, facilities, and membership price; trainers can find open gym jobs by radius. Gym discovery offers list and map views, address search, and current-location selection. Address lookup uses OpenStreetMap Nominatim and displays attribution. Searches are cached and rate-limited by the API to respect the [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/).
+
+Membership plans are managed by the gym and can be requested by trainees. Owners can edit or deactivate plans, members, onboarding forms, and gym details; archived and completed records and existing plan assignments are retained where needed for history. Owners can publish trainer jobs and review job applications or membership requests. Trainers can manage private reusable templates and assigned schedules. Each date still supports one legacy workout and diet plan and one progress entry. Sign-in lasts until app restart, sign-out, or server session expiry.
+
+For standalone Android builds, provide a restricted Google Maps API key through `GOOGLE_MAPS_API_KEY`. The key is added to the client application and should be restricted to the Android package name and signing certificate. Expo Go uses its own maps configuration. iOS uses the platform map provider.
 
 ## Database upgrade
 
-The API initializes new tables at startup and upgrades the existing users table to allow `gym_id` to be empty. Existing gym accounts, credentials, sessions, plans, progress, and single-form answers are retained. Existing assigned forms are copied into the ordered onboarding table. The database path remains controlled by `GYM_MATE_DB`; no new environment variables are required.
+The API initializes new tables at startup and upgrades existing tables in place. Existing gym accounts, credentials, sessions, plans, progress, forms, memberships, advertisements, and applications are retained. Existing assigned forms are copied into the ordered onboarding table. Historical membership purchases keep a snapshot of their plan details and price. Membership advertisements from earlier versions are no longer shown as listings; membership plans remain available through gym discovery. The database path remains controlled by `GYM_MATE_DB`.
 
 ## Checks
 

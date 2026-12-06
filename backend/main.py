@@ -7,9 +7,13 @@ import os
 import secrets
 import sqlite3
 import time
+import math
+import threading
+from urllib.parse import urlencode
+from urllib.request import Request as UrlRequest, urlopen
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -31,7 +35,12 @@ async def lifespan(app):
     with database() as db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS gyms (
-                id INTEGER PRIMARY KEY, name TEXT NOT NULL
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                location_lat REAL, location_lon REAL, address TEXT NOT NULL DEFAULT '',
+                city TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '',
+                postal_code TEXT NOT NULL DEFAULT '', contact TEXT NOT NULL DEFAULT '',
+                facilities TEXT NOT NULL DEFAULT '[]', images TEXT NOT NULL DEFAULT '[]',
+                active INTEGER NOT NULL DEFAULT 1, discoverable INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, gym_id INTEGER REFERENCES gyms,
@@ -59,12 +68,35 @@ async def lifespan(app):
             CREATE TABLE IF NOT EXISTS forms (
                 id INTEGER PRIMARY KEY, gym_id INTEGER NOT NULL REFERENCES gyms,
                 role TEXT NOT NULL, name TEXT NOT NULL, fields TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                description TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1,
+                archived INTEGER NOT NULL DEFAULT 0, previous_id INTEGER REFERENCES forms
             );
             CREATE TABLE IF NOT EXISTS memberships (
                 id INTEGER PRIMARY KEY, gym_id INTEGER NOT NULL REFERENCES gyms,
                 name TEXT NOT NULL, duration_days INTEGER NOT NULL, price REAL NOT NULL,
-                description TEXT NOT NULL DEFAULT ''
+                description TEXT NOT NULL DEFAULT '', benefits TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS membership_requests (
+                id INTEGER PRIMARY KEY, gym_id INTEGER NOT NULL REFERENCES gyms,
+                user_id INTEGER NOT NULL REFERENCES users, status TEXT NOT NULL DEFAULT 'pending',
+                membership_id INTEGER REFERENCES memberships,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(gym_id,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS membership_enrollments (
+                id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users,
+                gym_id INTEGER NOT NULL REFERENCES gyms, membership_id INTEGER REFERENCES memberships,
+                plan_name TEXT NOT NULL, duration_days INTEGER NOT NULL, price REAL NOT NULL,
+                benefits TEXT NOT NULL DEFAULT '', start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS geocode_cache (
+                query TEXT PRIMARY KEY, result TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS service_rate_limits (
+                service TEXT PRIMARY KEY, next_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS user_forms (
                 user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
@@ -88,13 +120,14 @@ async def lifespan(app):
                 id INTEGER PRIMARY KEY, trainee_id INTEGER NOT NULL REFERENCES users,
                 trainer_id INTEGER NOT NULL REFERENCES users, template_id INTEGER REFERENCES plan_templates ON DELETE SET NULL,
                 name TEXT NOT NULL, schedule TEXT NOT NULL, instructions TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, active INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS gym_ads (
                 id INTEGER PRIMARY KEY, gym_id INTEGER NOT NULL REFERENCES gyms,
                 type TEXT NOT NULL CHECK(type IN ('job','membership')), title TEXT NOT NULL,
                 details TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                status TEXT NOT NULL DEFAULT 'open'
             );
             CREATE TABLE IF NOT EXISTS applications (
                 id INTEGER PRIMARY KEY, ad_id INTEGER NOT NULL REFERENCES gym_ads ON DELETE CASCADE,
@@ -103,6 +136,30 @@ async def lifespan(app):
                 UNIQUE(ad_id,user_id)
             );
         """)
+        gym_columns = {row["name"] for row in db.execute("PRAGMA table_info(gyms)")}
+        for name, declaration in (
+            ("location_lat", "REAL"), ("location_lon", "REAL"), ("address", "TEXT NOT NULL DEFAULT ''"),
+            ("city", "TEXT NOT NULL DEFAULT ''"), ("state", "TEXT NOT NULL DEFAULT ''"),
+            ("postal_code", "TEXT NOT NULL DEFAULT ''"), ("contact", "TEXT NOT NULL DEFAULT ''"),
+            ("facilities", "TEXT NOT NULL DEFAULT '[]'"), ("images", "TEXT NOT NULL DEFAULT '[]'"),
+            ("active", "INTEGER NOT NULL DEFAULT 1"), ("discoverable", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in gym_columns:
+                db.execute(f"ALTER TABLE gyms ADD COLUMN {name} {declaration}")
+        membership_columns = {row["name"] for row in db.execute("PRAGMA table_info(memberships)")}
+        for name, declaration in (("benefits", "TEXT NOT NULL DEFAULT ''"), ("active", "INTEGER NOT NULL DEFAULT 1")):
+            if name not in membership_columns:
+                db.execute(f"ALTER TABLE memberships ADD COLUMN {name} {declaration}")
+        form_columns={row["name"] for row in db.execute("PRAGMA table_info(forms)")}
+        for name,declaration in (("description","TEXT NOT NULL DEFAULT ''"),("version","INTEGER NOT NULL DEFAULT 1"),("archived","INTEGER NOT NULL DEFAULT 0"),("previous_id","INTEGER")):
+            if name not in form_columns: db.execute(f"ALTER TABLE forms ADD COLUMN {name} {declaration}")
+        assigned_columns={row["name"] for row in db.execute("PRAGMA table_info(assigned_plans)")}
+        if "active" not in assigned_columns: db.execute("ALTER TABLE assigned_plans ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+        ad_columns = {row["name"] for row in db.execute("PRAGMA table_info(gym_ads)")}
+        if "status" not in ad_columns:
+            db.execute("ALTER TABLE gym_ads ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_gyms_geo ON gyms(discoverable, active, location_lat, location_lon)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_job_ads_status ON gym_ads(type, published, status, gym_id)")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
         template_columns = {row["name"] for row in db.execute("PRAGMA table_info(plan_templates)")}
         if "instructions" not in template_columns:
@@ -139,11 +196,26 @@ async def lifespan(app):
             db.execute("UPDATE users SET member_code = ? WHERE id = ?", (f"{prefix}{row['id']:06d}", row["id"]))
         db.execute("""INSERT OR IGNORE INTO user_forms(user_id,form_id,position,answers,submitted)
             SELECT id,form_id,0,form_answers,form_submitted FROM users WHERE form_id IS NOT NULL""")
+        # Capture the currently assigned plan before owners can edit its price or benefits.
+        # A stable date tuple keeps this migration idempotent across restarts.
+        db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
+            price,benefits,start_date,end_date)
+            SELECT u.id,u.gym_id,m.id,m.name,m.duration_days,m.price,m.benefits,
+                COALESCE(u.membership_start,date('now')),
+                COALESCE(u.membership_end,date('now','+' || m.duration_days || ' days'))
+            FROM users u JOIN memberships m ON m.id=u.membership_id
+            WHERE u.gym_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM membership_enrollments e WHERE e.user_id=u.id
+                  AND e.membership_id=m.id
+                  AND e.start_date=COALESCE(u.membership_start,date('now'))
+                  AND e.end_date=COALESCE(u.membership_end,date('now','+' || m.duration_days || ' days'))
+            )""")
     yield
 
 
 app = FastAPI(title="Gym Mate", lifespan=lifespan)
 bearer = HTTPBearer(auto_error=False)
+_geocode_lock = threading.Lock()
 
 
 class Credentials(BaseModel):
@@ -164,8 +236,32 @@ class ProfileUpdate(BaseModel):
     details: str = Field(default="", max_length=4000)
 
 
+class GymLocation(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    address: str = Field(min_length=1, max_length=300)
+    city: str = Field(min_length=1, max_length=120)
+    state: str = Field(default="", max_length=120)
+    postal_code: str = Field(default="", max_length=30)
+
+
 class GymRegistration(Profile):
     gym_name: str = Field(min_length=1, max_length=100)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    address: str = Field(min_length=1, max_length=300)
+    city: str = Field(min_length=1, max_length=120)
+    state: str = Field(default="", max_length=120)
+    postal_code: str = Field(default="", max_length=30)
+
+
+class GymProfileUpdate(GymLocation):
+    gym_name: str = Field(min_length=1, max_length=120)
+    contact: str = Field(default="", max_length=200)
+    facilities: list[str] = Field(default_factory=list, max_length=100)
+    images: list[str] = Field(default_factory=list, max_length=20)
+    active: bool = True
+    discoverable: bool = True
 
 
 class Member(Profile):
@@ -174,6 +270,15 @@ class Member(Profile):
     details: str = Field(default="", max_length=4000)
     form_id: Optional[int] = None
     form_ids: list[int] = Field(default_factory=list, max_length=20)
+    membership_id: Optional[int] = None
+    membership_start: Optional[date] = None
+    membership_end: Optional[date] = None
+
+
+class MemberUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    details: str = Field(default="", max_length=4000)
+    trainer_id: Optional[int] = None
     membership_id: Optional[int] = None
     membership_start: Optional[date] = None
     membership_end: Optional[date] = None
@@ -190,6 +295,7 @@ class FormField(BaseModel):
 
 class FormDefinition(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=1000)
     role: Literal["trainer", "trainee"]
     fields: list[FormField] = Field(min_length=1, max_length=40)
 
@@ -205,6 +311,8 @@ class Membership(BaseModel):
     duration_days: int = Field(gt=0, le=3650)
     price: float = Field(ge=0, le=10000000)
     description: str = Field(default="", max_length=1000)
+    benefits: str = Field(default="", max_length=2000)
+    active: bool = True
 
 
 class Plan(BaseModel):
@@ -233,16 +341,30 @@ class TemplateData(BaseModel):
     instructions: str = Field(default="", max_length=4000)
 
 
+class CategoryData(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
 class AdData(BaseModel):
-    type: Literal["job", "membership"]
+    type: Literal["job"] = "job"
     title: str = Field(min_length=1, max_length=120)
     details: dict[str, object] = Field(default_factory=dict)
     published: bool = False
+    status: Literal["open", "closed", "archived"] = "open"
 
 
 class ApplicationDecision(BaseModel):
     status: Literal["accepted", "rejected"]
     trainer_id: Optional[int] = None
+
+
+class MembershipRequestDecision(BaseModel):
+    status: Literal["accepted", "rejected"]
+    trainer_id: Optional[int] = None
+
+
+class MembershipRequestData(BaseModel):
+    membership_id: Optional[int] = None
 
 
 class AssignedPlanData(BaseModel):
@@ -342,8 +464,9 @@ def register_gym(data: GymRegistration):
     if not data.gym_name.strip():
         raise HTTPException(422, "Enter a gym name")
     with database() as db:
-        gym_id = db.execute("INSERT INTO gyms (name) VALUES (?)",
-                            (data.gym_name.strip(),)).lastrowid
+        gym_id = db.execute("""INSERT INTO gyms(name,location_lat,location_lon,address,city,state,postal_code,discoverable)
+            VALUES (?,?,?,?,?,?,?,1)""",(data.gym_name.strip(),data.latitude,data.longitude,data.address.strip(),
+            data.city.strip(),data.state.strip(),data.postal_code.strip())).lastrowid
         return issue_session(db, create_user(db, data, gym_id, "owner"))
 
 
@@ -357,9 +480,202 @@ def register_independent(data: IndependentRegistration):
 @app.get("/me/association")
 def my_association(user=Depends(current_user)):
     with database() as db:
-        gym=db.execute("SELECT id,name FROM gyms WHERE id=?",(user["gym_id"],)).fetchone() if user["gym_id"] else None
+        gym=db.execute("SELECT id,name,address,city,state,postal_code,location_lat,location_lon FROM gyms WHERE id=?",(user["gym_id"],)).fetchone() if user["gym_id"] else None
         trainer=db.execute("SELECT id,name,email,member_code FROM users WHERE id=? AND gym_id=? AND role='trainer'",(user["trainer_id"],user["gym_id"])).fetchone() if user["trainer_id"] and user["gym_id"] else None
         return {"gym":dict(gym) if gym else None,"trainer":dict(trainer) if trainer else None}
+
+
+def gym_payload(row):
+    data=dict(row)
+    data["latitude"]=data.pop("location_lat")
+    data["longitude"]=data.pop("location_lon")
+    data["facilities"]=json.loads(data.get("facilities") or "[]")
+    data["images"]=json.loads(data.get("images") or "[]")
+    data["active"]=bool(data["active"])
+    data["discoverable"]=bool(data["discoverable"])
+    return data
+
+
+@app.get("/my-gym")
+def get_my_gym(user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        row=db.execute("SELECT * FROM gyms WHERE id=?",(user["gym_id"],)).fetchone()
+        return gym_payload(row)
+
+
+@app.put("/my-gym")
+def update_my_gym(data:GymProfileUpdate,user=Depends(current_user)):
+    require_role(user,"owner")
+    name=data.gym_name.strip(); address=data.address.strip(); city=data.city.strip()
+    if not name or not address or not city: raise HTTPException(422,"Enter a gym name, full address, and city")
+    facilities=list(dict.fromkeys(value.strip() for value in data.facilities if value.strip()))
+    with database() as db:
+        db.execute("""UPDATE gyms SET name=?,location_lat=?,location_lon=?,address=?,city=?,state=?,postal_code=?,
+            contact=?,facilities=?,images=?,active=?,discoverable=? WHERE id=?""",
+            (name,data.latitude,data.longitude,address,city,data.state.strip(),data.postal_code.strip(),data.contact.strip(),
+             json.dumps(facilities),json.dumps(data.images),int(data.active),int(data.discoverable),user["gym_id"]))
+        return gym_payload(db.execute("SELECT * FROM gyms WHERE id=?",(user["gym_id"],)).fetchone())
+
+
+@app.get("/geocode")
+def geocode(query: str = Query(min_length=2, max_length=200), user=Depends(current_user)):
+    normalized=" ".join(query.split()).casefold()
+    with database() as db:
+        cached=db.execute("SELECT result FROM geocode_cache WHERE query=?",(normalized,)).fetchone()
+        if cached: return json.loads(cached["result"])
+    params=urlencode({"q":query.strip(),"format":"jsonv2","addressdetails":1,"limit":5})
+    req=UrlRequest("https://nominatim.openstreetmap.org/search?"+params,headers={"User-Agent":"GymMate/1.0 (+https://github.com/iamranjith04/gym-mate-mobile-app)"})
+    try:
+        with _geocode_lock:
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                now=time.time()
+                row=db.execute("SELECT next_at FROM service_rate_limits WHERE service='nominatim'").fetchone()
+                slot=max(now,row["next_at"] if row else now)
+                db.execute("INSERT INTO service_rate_limits(service,next_at) VALUES ('nominatim',?) ON CONFLICT(service) DO UPDATE SET next_at=excluded.next_at",(slot+1.05,))
+                db.commit()
+            if slot>now: time.sleep(slot-now)
+            with urlopen(req,timeout=8) as response: raw=json.loads(response.read().decode("utf-8"))
+    except Exception:
+        raise HTTPException(503,"Location search is temporarily unavailable. Select the location on the map or try again.")
+    result=[]
+    for item in raw:
+        addr=item.get("address",{})
+        result.append({"latitude":float(item["lat"]),"longitude":float(item["lon"]),
+            "address":item.get("display_name",query.strip()),"city":addr.get("city") or addr.get("town") or addr.get("village") or addr.get("municipality") or "",
+            "state":addr.get("state", ""),"postal_code":addr.get("postcode", "")})
+    with database() as db:
+        db.execute("INSERT OR REPLACE INTO geocode_cache(query,result) VALUES (?,?)",(normalized,json.dumps(result)))
+    return result
+
+
+def distance_meters(lat1,lon1,lat2,lon2):
+    radius=6371000
+    p1,p2=math.radians(lat1),math.radians(lat2)
+    dp=math.radians(lat2-lat1); dl=math.radians(lon2-lon1)
+    a=math.sin(dp/2)**2+math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    return 2*radius*math.asin(min(1,math.sqrt(a)))
+
+
+def longitude_bbox(longitude,delta,column="location_lon"):
+    if delta>=180: return "1=1",[]
+    low,high=longitude-delta,longitude+delta
+    if low < -180: return f"({column} >= ? OR {column} <= ?)",[low+360,high]
+    if high > 180: return f"({column} >= ? OR {column} <= ?)",[low,high-360]
+    return f"{column} BETWEEN ? AND ?",[low,high]
+
+
+def gym_details(db,row,distance=None):
+    gym=gym_payload(row)
+    gym["membership_plans"]=[dict(plan,benefits=plan["benefits"]) for plan in db.execute(
+        "SELECT id,name,duration_days,price,description,benefits FROM memberships WHERE gym_id=? AND active=1 ORDER BY price,name",(row["id"],))]
+    if distance is not None: gym["distance_m"]=round(distance)
+    return gym
+
+
+@app.get("/gyms/discover")
+def discover_gyms(latitude:float=Query(ge=-90,le=90),longitude:float=Query(ge=-180,le=180),
+    radius_m:float=Query(default=5000,gt=0,le=100000),min_price:Optional[float]=Query(default=None,ge=0),
+    max_price:Optional[float]=Query(default=None,ge=0),facilities:list[str]=Query(default=[]),
+    user=Depends(current_user)):
+    require_role(user,"trainee")
+    if min_price is not None and max_price is not None and min_price>max_price: raise HTTPException(422,"Minimum price must not exceed maximum price")
+    lat_delta=radius_m/110574
+    lon_delta=min(180,radius_m/(111320*max(0.01,math.cos(math.radians(latitude)))))
+    lon_sql,lon_args=longitude_bbox(longitude,lon_delta)
+    with database() as db:
+        rows=db.execute(f"SELECT * FROM gyms WHERE active=1 AND discoverable=1 AND location_lat BETWEEN ? AND ? AND {lon_sql}",
+            [max(-90,latitude-lat_delta),min(90,latitude+lat_delta),*lon_args]).fetchall()
+        results=[]
+        for row in rows:
+            distance=distance_meters(latitude,longitude,row["location_lat"],row["location_lon"])
+            if distance>radius_m: continue
+            item=gym_details(db,row,distance)
+            if any(value.casefold() not in [f.casefold() for f in item["facilities"]] for value in facilities): continue
+            plans=item["membership_plans"]
+            if min_price is not None: plans=[p for p in plans if p["price"]>=min_price]
+            if max_price is not None: plans=[p for p in plans if p["price"]<=max_price]
+            if (min_price is not None or max_price is not None) and not plans: continue
+            item["membership_plans"]=plans
+            if plans: item["starting_price"]=min(plan["price"] for plan in plans)
+            results.append(item)
+        return sorted(results,key=lambda item:item["distance_m"])
+
+
+@app.get("/gyms/{gym_id}")
+def gym_public_details(gym_id:int,user=Depends(current_user)):
+    require_role(user,"trainee")
+    with database() as db:
+        row=db.execute("SELECT * FROM gyms WHERE id=? AND active=1 AND discoverable=1",(gym_id,)).fetchone()
+        if not row: raise HTTPException(404,"Gym unavailable")
+        return gym_details(db,row)
+
+
+@app.post("/gyms/{gym_id}/requests",status_code=201)
+def request_gym_membership(gym_id:int,data:MembershipRequestData,user=Depends(current_user)):
+    require_role(user,"trainee")
+    with database() as db:
+        gym=db.execute("SELECT id FROM gyms WHERE id=? AND active=1 AND discoverable=1",(gym_id,)).fetchone()
+        if not gym: raise HTTPException(404,"Gym unavailable")
+        if user["gym_id"] is not None: raise HTTPException(409,"Leave your current gym before requesting another membership")
+        if data.membership_id is not None and not db.execute("SELECT 1 FROM memberships WHERE id=? AND gym_id=? AND active=1",(data.membership_id,gym_id)).fetchone():
+            raise HTTPException(422,"Select an active membership plan from this gym")
+        prior=db.execute("SELECT id,status FROM membership_requests WHERE gym_id=? AND user_id=?",(gym_id,user["id"])).fetchone()
+        if prior:
+            if prior["status"]=="pending": raise HTTPException(409,"You already have a pending request for this gym")
+            db.execute("UPDATE membership_requests SET status='pending',membership_id=?,created_at=CURRENT_TIMESTAMP WHERE id=?",(data.membership_id,prior["id"]))
+            key=prior["id"]
+        else:
+            key=db.execute("INSERT INTO membership_requests(gym_id,user_id,membership_id) VALUES (?,?,?)",(gym_id,user["id"],data.membership_id)).lastrowid
+        return {"id":key,"gym_id":gym_id,"status":"pending"}
+
+
+@app.get("/membership-requests")
+def my_membership_requests(user=Depends(current_user)):
+    require_role(user,"trainee")
+    with database() as db:
+        return [dict(row) for row in db.execute("""SELECT r.*,g.name AS gym_name,m.name AS plan_name,m.price
+            FROM membership_requests r JOIN gyms g ON g.id=r.gym_id LEFT JOIN memberships m ON m.id=r.membership_id
+            WHERE r.user_id=? ORDER BY r.created_at DESC""",(user["id"],))]
+
+
+@app.get("/owner/membership-requests")
+def owner_membership_requests(user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        return [dict(row) for row in db.execute("""SELECT r.*,u.name AS applicant_name,u.email,m.name AS plan_name,m.price
+            FROM membership_requests r JOIN users u ON u.id=r.user_id LEFT JOIN memberships m ON m.id=r.membership_id
+            WHERE r.gym_id=? ORDER BY r.created_at DESC""",(user["gym_id"],))]
+
+
+@app.put("/owner/membership-requests/{request_id}")
+def decide_membership_request(request_id:int,data:MembershipRequestDecision,user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        row=db.execute("SELECT * FROM membership_requests WHERE id=? AND gym_id=?",(request_id,user["gym_id"])).fetchone()
+        if not row: raise HTTPException(404,"Membership request unavailable")
+        if row["status"]!="pending": raise HTTPException(409,"This request has already been reviewed")
+        if data.status=="accepted":
+            member=db.execute("SELECT role,gym_id FROM users WHERE id=?",(row["user_id"],)).fetchone()
+            if member["role"]!="trainee" or member["gym_id"] is not None: raise HTTPException(409,"This account cannot join another gym")
+            if data.trainer_id is not None and not db.execute("SELECT 1 FROM users WHERE id=? AND gym_id=? AND role='trainer'",(data.trainer_id,user["gym_id"])).fetchone():
+                raise HTTPException(422,"Assign a trainer from this gym")
+            if row["membership_id"] is not None:
+                plan=db.execute("SELECT * FROM memberships WHERE id=? AND gym_id=? AND active=1",(row["membership_id"],user["gym_id"])).fetchone()
+                if not plan: raise HTTPException(409,"The requested plan is no longer available")
+                start=date.today();end=start+timedelta(days=plan["duration_days"])
+                db.execute("UPDATE users SET membership_id=?,membership_start=?,membership_end=? WHERE id=?",(plan["id"],start.isoformat(),end.isoformat(),row["user_id"]))
+                db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
+                    price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (row["user_id"],user["gym_id"],plan["id"],plan["name"],plan["duration_days"],plan["price"],
+                     plan["benefits"],start.isoformat(),end.isoformat()))
+            db.execute("UPDATE users SET gym_id=?,trainer_id=? WHERE id=?",(user["gym_id"],data.trainer_id,row["user_id"]))
+            forms=db.execute("SELECT id FROM forms WHERE gym_id=? AND role='trainee' AND archived=0 ORDER BY id DESC",(user["gym_id"],)).fetchall()
+            for position,form in enumerate(forms): db.execute("INSERT OR IGNORE INTO user_forms(user_id,form_id,position) VALUES (?,?,?)",(row["user_id"],form["id"],position))
+            db.execute("UPDATE users SET form_id=?,form_submitted=? WHERE id=?",(forms[0]["id"] if forms else None,int(not forms),row["user_id"]))
+        db.execute("UPDATE membership_requests SET status=? WHERE id=?",(data.status,request_id))
+        return {"id":request_id,"status":data.status}
 
 
 @app.put("/me/profile")
@@ -427,13 +743,13 @@ def add_member(data: Member, user=Depends(current_user)):
         membership_start = membership_end = None
         form_ids = list(dict.fromkeys(data.form_ids or ([data.form_id] if data.form_id else [])))
         for form_id in form_ids:
-            if not db.execute("SELECT 1 FROM forms WHERE id = ? AND gym_id = ? AND role = ?",
+            if not db.execute("SELECT 1 FROM forms WHERE id = ? AND gym_id = ? AND role = ? AND archived=0",
                               (form_id, user["gym_id"], data.role)).fetchone():
                 raise HTTPException(422, "Select forms for this role from your gym")
         membership = None
         if data.membership_id is not None:
             membership = db.execute(
-            "SELECT id, duration_days FROM memberships WHERE id = ? AND gym_id = ?",
+            "SELECT id,name,duration_days,price,benefits FROM memberships WHERE id = ? AND gym_id = ? AND active=1",
             (data.membership_id, user["gym_id"]),
             ).fetchone()
             if not membership:
@@ -469,10 +785,74 @@ def add_member(data: Member, user=Depends(current_user)):
         for position, form_id in enumerate(form_ids):
             db.execute("INSERT INTO user_forms(user_id,form_id,position) VALUES (?,?,?)",
                        (member["id"], form_id, position))
+        if membership is not None:
+            db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
+                price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (member["id"],user["gym_id"],membership["id"],membership["name"],membership["duration_days"],
+                 membership["price"],membership["benefits"],membership_start,membership_end))
         result = profile(member)
         result["forms_pending"] = len(form_ids)
         result["form_complete"] = not form_ids
         return result
+
+
+@app.get("/members/{member_id}")
+def member_detail(member_id:int,user=Depends(current_user)):
+    with database() as db:
+        if user["role"]=="owner":
+            row=db.execute("SELECT * FROM users WHERE id=? AND gym_id=? AND role!='owner'",(member_id,user["gym_id"])).fetchone()
+        elif user["role"]=="trainer":
+            row=db.execute("SELECT * FROM users WHERE id=? AND gym_id=? AND trainer_id=? AND role='trainee'",(member_id,user["gym_id"],user["id"])).fetchone()
+        else: raise HTTPException(403,"This action is unavailable for your account")
+        if not row: raise HTTPException(404,"Member unavailable")
+        result=profile(row)
+        result["membership_history"]=[dict(item) for item in db.execute("SELECT * FROM membership_enrollments WHERE user_id=? ORDER BY created_at DESC",(member_id,))]
+        return result
+
+
+@app.put("/members/{member_id}")
+def update_member(member_id:int,data:MemberUpdate,user=Depends(current_user)):
+    require_role(user,"owner")
+    name=data.name.strip()
+    if not name: raise HTTPException(422,"Enter a name")
+    with database() as db:
+        member=db.execute("SELECT * FROM users WHERE id=? AND gym_id=? AND role!='owner'",(member_id,user["gym_id"])).fetchone()
+        if not member: raise HTTPException(404,"Member unavailable")
+        trainer_id=None
+        if member["role"]=="trainee" and data.trainer_id is not None:
+            trainer=db.execute("SELECT id FROM users WHERE id=? AND gym_id=? AND role='trainer'",(data.trainer_id,user["gym_id"])).fetchone()
+            if not trainer: raise HTTPException(422,"Select a trainer from this gym")
+            trainer_id=trainer["id"]
+        plan=None;start=end=None
+        if data.membership_id is not None:
+            plan=db.execute("SELECT * FROM memberships WHERE id=? AND gym_id=? AND active=1",(data.membership_id,user["gym_id"])).fetchone()
+            if not plan: raise HTTPException(422,"Select an active membership from your gym")
+            if member["membership_id"]==data.membership_id:
+                start=data.membership_start.isoformat() if data.membership_start else member["membership_start"]
+                end=data.membership_end.isoformat() if data.membership_end else member["membership_end"]
+            else:
+                start_date=data.membership_start or date.today()
+                end_date=data.membership_end or start_date+timedelta(days=plan["duration_days"])
+                if end_date<start_date: raise HTTPException(422,"Membership end date must be on or after its start date")
+                start,end=start_date.isoformat(),end_date.isoformat()
+        db.execute("UPDATE users SET name=?,details=?,trainer_id=?,membership_id=?,membership_start=?,membership_end=? WHERE id=?",
+            (name,data.details.strip(),trainer_id,data.membership_id,start,end,member_id))
+        if plan is not None and member["membership_id"]!=data.membership_id:
+            db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
+                price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (member_id,user["gym_id"],plan["id"],plan["name"],plan["duration_days"],plan["price"],plan["benefits"],start,end))
+        return profile(db.execute("SELECT * FROM users WHERE id=?",(member_id,)).fetchone())
+
+
+@app.delete("/members/{member_id}",status_code=204)
+def remove_member(member_id:int,user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        member=db.execute("SELECT id,role FROM users WHERE id=? AND gym_id=? AND role!='owner'",(member_id,user["gym_id"])).fetchone()
+        if not member: raise HTTPException(404,"Member unavailable")
+        if member["role"]=="trainer":
+            db.execute("UPDATE users SET trainer_id=NULL WHERE gym_id=? AND trainer_id=?",(user["gym_id"],member_id))
+        db.execute("UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,membership_start=NULL,membership_end=NULL,form_id=NULL,form_submitted=1 WHERE id=?",(member_id,))
 
 
 @app.get("/forms")
@@ -480,7 +860,7 @@ def list_forms(user=Depends(current_user)):
     require_role(user, "owner")
     with database() as db:
         return [dict(row, fields=json.loads(row["fields"])) for row in db.execute(
-            "SELECT * FROM forms WHERE gym_id = ? ORDER BY id DESC", (user["gym_id"],))]
+            "SELECT * FROM forms WHERE gym_id = ? ORDER BY archived,id DESC", (user["gym_id"],))]
 
 
 @app.post("/forms", status_code=201)
@@ -493,10 +873,48 @@ def create_form(data: FormDefinition, user=Depends(current_user)):
         if field.type in ("choice", "multichoice") and len(field.options) < 2:
             raise HTTPException(422, f"Add at least two choices for {field.label}")
     with database() as db:
-        key = db.execute("INSERT INTO forms (gym_id, role, name, fields) VALUES (?, ?, ?, ?)",
+        key = db.execute("INSERT INTO forms (gym_id, role, name, fields, description) VALUES (?, ?, ?, ?, ?)",
                           (user["gym_id"], data.role, data.name.strip(),
-                           json.dumps([field.dict() for field in data.fields]))).lastrowid
+                           json.dumps([field.dict() for field in data.fields]),data.description.strip())).lastrowid
         return {"id": key, "gym_id": user["gym_id"], **data.dict()}
+
+
+def validate_form_definition(data):
+    ids=[field.id for field in data.fields]
+    if len(ids)!=len(set(ids)): raise HTTPException(422,"Form field identifiers must be unique")
+    for field in data.fields:
+        if field.type in ("choice","multichoice") and len(field.options)<2:
+            raise HTTPException(422,f"Add at least two choices for {field.label}")
+
+
+@app.put("/forms/{form_id}")
+def update_form(form_id:int,data:FormDefinition,user=Depends(current_user)):
+    require_role(user,"owner");validate_form_definition(data)
+    with database() as db:
+        old=db.execute("SELECT * FROM forms WHERE id=? AND gym_id=? AND archived=0",(form_id,user["gym_id"])).fetchone()
+        if not old: raise HTTPException(404,"Form unavailable")
+        if old["role"]!=data.role: raise HTTPException(422,"Form role cannot change when editing a form")
+        fields=json.dumps([field.dict() for field in data.fields])
+        key=db.execute("INSERT INTO forms(gym_id,role,name,fields,description,version,previous_id) VALUES (?,?,?,?,?,?,?)",
+            (user["gym_id"],data.role,data.name.strip(),fields,data.description.strip(),old["version"]+1,form_id)).lastrowid
+        valid_ids={field.id for field in data.fields}
+        for assigned in db.execute("SELECT user_id,answers FROM user_forms WHERE form_id=? AND submitted=0",(form_id,)).fetchall():
+            answers=json.loads(assigned["answers"] or "{}")
+            db.execute("UPDATE user_forms SET form_id=?,answers=? WHERE user_id=? AND form_id=?",
+                (key,json.dumps({k:v for k,v in answers.items() if k in valid_ids}),assigned["user_id"],form_id))
+        db.execute("UPDATE users SET form_id=? WHERE form_id=?",(key,form_id))
+        db.execute("UPDATE forms SET archived=1 WHERE id=?",(form_id,))
+        return {"id":key,"gym_id":user["gym_id"],"version":old["version"]+1,**data.dict()}
+
+
+@app.delete("/forms/{form_id}",status_code=204)
+def archive_form(form_id:int,user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        result=db.execute("UPDATE forms SET archived=1 WHERE id=? AND gym_id=? AND archived=0",(form_id,user["gym_id"]))
+        if not result.rowcount: raise HTTPException(404,"Form unavailable")
+        db.execute("UPDATE user_forms SET submitted=1 WHERE form_id=? AND submitted=0",(form_id,))
+        db.execute("UPDATE users SET form_submitted=1 WHERE id IN (SELECT user_id FROM user_forms WHERE form_id=?) AND NOT EXISTS (SELECT 1 FROM user_forms uf WHERE uf.user_id=users.id AND uf.submitted=0)",(form_id,))
 
 
 @app.get("/memberships")
@@ -516,9 +934,29 @@ def create_membership(data: Membership, user=Depends(current_user)):
     if not name or not 1 <= days <= 3650 or not 0 <= price <= 10000000:
         raise HTTPException(422, "Enter a name, duration up to 10 years, and valid price")
     with database() as db:
-        key = db.execute("INSERT INTO memberships (gym_id, name, duration_days, price, description) VALUES (?, ?, ?, ?, ?)",
-                          (user["gym_id"], name, days, price, description)).lastrowid
+        key = db.execute("INSERT INTO memberships (gym_id, name, duration_days, price, description,benefits,active) VALUES (?, ?, ?, ?, ?,?,?)",
+                          (user["gym_id"], name, days, price, description,data.benefits.strip(),int(data.active))).lastrowid
         return dict(db.execute("SELECT * FROM memberships WHERE id = ?", (key,)).fetchone())
+
+
+@app.put("/memberships/{membership_id}")
+def update_membership(membership_id:int,data:Membership,user=Depends(current_user)):
+    require_role(user,"owner")
+    if not data.name.strip(): raise HTTPException(422,"Enter a plan name")
+    with database() as db:
+        result=db.execute("""UPDATE memberships SET name=?,duration_days=?,price=?,description=?,benefits=?,active=?
+            WHERE id=? AND gym_id=?""",(data.name.strip(),data.duration_days,data.price,data.description.strip(),
+            data.benefits.strip(),int(data.active),membership_id,user["gym_id"]))
+        if not result.rowcount: raise HTTPException(404,"Membership plan unavailable")
+        return dict(db.execute("SELECT * FROM memberships WHERE id=?",(membership_id,)).fetchone())
+
+
+@app.delete("/memberships/{membership_id}",status_code=204)
+def archive_membership(membership_id:int,user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        if not db.execute("UPDATE memberships SET active=0 WHERE id=? AND gym_id=?",(membership_id,user["gym_id"])).rowcount:
+            raise HTTPException(404,"Membership plan unavailable")
 
 
 @app.get("/templates")
@@ -527,6 +965,43 @@ def list_templates(user=Depends(current_user)):
     with database() as db:
         rows = db.execute("SELECT * FROM plan_templates WHERE trainer_id=? AND archived=0 ORDER BY name", (user["id"],))
         return [dict(row, tags=json.loads(row["tags"]), schedule=json.loads(row["schedule"])) for row in rows]
+
+
+@app.get("/template-categories")
+def list_template_categories(user=Depends(current_user)):
+    require_role(user,"trainer")
+    with database() as db: return [row["name"] for row in db.execute("SELECT name FROM template_categories WHERE trainer_id=? ORDER BY name",(user["id"],))]
+
+
+@app.post("/template-categories",status_code=201)
+def create_template_category(data:CategoryData,user=Depends(current_user)):
+    require_role(user,"trainer");name=data.name.strip()
+    if not name: raise HTTPException(422,"Enter a category name")
+    with database() as db:
+        try: db.execute("INSERT INTO template_categories VALUES (?,?)",(user["id"],name))
+        except sqlite3.IntegrityError: raise HTTPException(409,"Category already exists")
+        return {"name":name}
+
+
+@app.put("/template-categories/{category_name}")
+def rename_template_category(category_name:str,data:CategoryData,user=Depends(current_user)):
+    require_role(user,"trainer");name=data.name.strip()
+    if not name: raise HTTPException(422,"Enter a category name")
+    with database() as db:
+        if not db.execute("SELECT 1 FROM template_categories WHERE trainer_id=? AND name=?",(user["id"],category_name)).fetchone(): raise HTTPException(404,"Category unavailable")
+        if name!=category_name and db.execute("SELECT 1 FROM template_categories WHERE trainer_id=? AND name=?",(user["id"],name)).fetchone(): raise HTTPException(409,"Category already exists")
+        db.execute("UPDATE template_categories SET name=? WHERE trainer_id=? AND name=?",(name,user["id"],category_name))
+        db.execute("UPDATE plan_templates SET category=? WHERE trainer_id=? AND category=?",(name,user["id"],category_name))
+        return {"name":name}
+
+
+@app.delete("/template-categories/{category_name}",status_code=204)
+def delete_template_category(category_name:str,user=Depends(current_user)):
+    require_role(user,"trainer")
+    with database() as db:
+        if not db.execute("SELECT 1 FROM template_categories WHERE trainer_id=? AND name=?",(user["id"],category_name)).fetchone(): raise HTTPException(404,"Category unavailable")
+        if db.execute("SELECT 1 FROM plan_templates WHERE trainer_id=? AND category=? AND archived=0",(user["id"],category_name)).fetchone(): raise HTTPException(409,"Move or archive templates in this category first")
+        db.execute("DELETE FROM template_categories WHERE trainer_id=? AND name=?",(user["id"],category_name))
 
 
 @app.post("/templates", status_code=201)
@@ -586,7 +1061,7 @@ def assign_template(trainee_id: int, data: AssignedPlanData, user=Depends(curren
 def get_assigned_plans(trainee_id: int, user=Depends(current_user)):
     with database() as db:
         check_trainee(db,user,trainee_id)
-        rows=db.execute("SELECT * FROM assigned_plans WHERE trainee_id=? ORDER BY created_at DESC",(trainee_id,))
+        rows=db.execute("SELECT * FROM assigned_plans WHERE trainee_id=? AND active=1 ORDER BY created_at DESC",(trainee_id,))
         return [dict(row,schedule=json.loads(row["schedule"])) for row in rows]
 
 
@@ -602,36 +1077,80 @@ def edit_assigned_plan(trainee_id:int,plan_id:int,data:AssignedPlanData,user=Dep
         return {"id":plan_id,"name":data.name,"schedule":data.schedule,"instructions":data.instructions}
 
 
-@app.get("/ads")
-def discover_ads(type: Optional[Literal["job","membership"]] = None, user=Depends(current_user)):
-    if user["role"] not in ("trainer","trainee"): raise HTTPException(403,"This action is unavailable for your account")
+@app.delete("/trainees/{trainee_id}/assigned-plans/{plan_id}",status_code=204)
+def remove_assigned_plan(trainee_id:int,plan_id:int,user=Depends(current_user)):
+    require_role(user,"trainer")
     with database() as db:
-        query="SELECT a.*,g.name AS gym_name FROM gym_ads a JOIN gyms g ON g.id=a.gym_id WHERE a.published=1"
-        args=[]
-        if type: query += " AND a.type=?"; args.append(type)
-        return [dict(row, details=json.loads(row["details"])) for row in db.execute(query+" ORDER BY a.created_at DESC",args)]
+        check_trainee(db,user,trainee_id)
+        result=db.execute("UPDATE assigned_plans SET active=0 WHERE id=? AND trainee_id=? AND trainer_id=? AND active=1",(plan_id,trainee_id,user["id"]))
+        if not result.rowcount: raise HTTPException(404,"Assigned plan unavailable")
+
+
+@app.get("/ads")
+def discover_ads(user=Depends(current_user)):
+    if user["role"] not in ("trainer","trainee"): raise HTTPException(403,"This action is unavailable for your account")
+    if user["role"]!="trainer": return []
+    with database() as db:
+        query="""SELECT a.*,g.name AS gym_name,g.address,g.city,g.state,g.location_lat,g.location_lon
+            FROM gym_ads a JOIN gyms g ON g.id=a.gym_id WHERE a.type='job' AND a.published=1 AND a.status='open'
+            AND g.active=1 AND g.discoverable=1"""
+        return [dict(row, details=json.loads(row["details"])) for row in db.execute(query+" ORDER BY a.created_at DESC")]
+
+
+@app.get("/jobs/discover")
+def discover_jobs(latitude:float=Query(ge=-90,le=90),longitude:float=Query(ge=-180,le=180),
+    radius_m:float=Query(default=10000,gt=0,le=100000),user=Depends(current_user)):
+    require_role(user,"trainer")
+    lat_delta=radius_m/110574
+    lon_delta=min(180,radius_m/(111320*max(0.01,math.cos(math.radians(latitude)))))
+    lon_sql,lon_args=longitude_bbox(longitude,lon_delta,"g.location_lon")
+    with database() as db:
+        rows=db.execute("""SELECT a.*,g.name AS gym_name,g.location_lat,g.location_lon,g.address,g.city,g.state
+            FROM gym_ads a JOIN gyms g ON g.id=a.gym_id WHERE a.type='job' AND a.published=1 AND a.status='open'
+            AND g.active=1 AND g.discoverable=1 AND g.location_lat BETWEEN ? AND ? AND """+lon_sql,
+            [max(-90,latitude-lat_delta),min(90,latitude+lat_delta),*lon_args]).fetchall()
+        results=[]
+        for row in rows:
+            distance=distance_meters(latitude,longitude,row["location_lat"],row["location_lon"])
+            if distance<=radius_m: results.append(dict(row,details=json.loads(row["details"]),distance_m=round(distance)))
+        return sorted(results,key=lambda item:item["distance_m"])
 
 
 @app.get("/owner/ads")
 def owner_ads(user=Depends(current_user)):
     require_role(user,"owner")
     with database() as db:
-        return [dict(row,details=json.loads(row["details"])) for row in db.execute("SELECT * FROM gym_ads WHERE gym_id=? ORDER BY created_at DESC",(user["gym_id"],))]
+        return [dict(row,details=json.loads(row["details"])) for row in db.execute("SELECT * FROM gym_ads WHERE gym_id=? AND type='job' ORDER BY created_at DESC",(user["gym_id"],))]
+
+
+def validate_job_ad(data):
+    details=data.details
+    gender=details.get("gender","any")
+    if gender not in ("male","female","any"): raise HTTPException(422,"Gender requirement must be male, female, or any")
+    required=("qualifications","experience","salary","employment_type","description","contact")
+    for key in required:
+        value=details.get(key)
+        if not isinstance(value,str) or not value.strip(): raise HTTPException(422,f"Enter {key.replace('_',' ')}")
+        if len(value)>2000: raise HTTPException(422,f"{key.replace('_',' ').title()} is too long")
 
 
 @app.post("/owner/ads",status_code=201)
 def create_ad(data: AdData,user=Depends(current_user)):
     require_role(user,"owner")
+    validate_job_ad(data)
     with database() as db:
-        key=db.execute("INSERT INTO gym_ads(gym_id,type,title,details,published) VALUES (?,?,?,?,?)",(user["gym_id"],data.type,data.title.strip(),json.dumps(data.details),data.published)).lastrowid
+        gym=db.execute("SELECT location_lat,address,city FROM gyms WHERE id=?",(user["gym_id"],)).fetchone()
+        if gym["location_lat"] is None or not gym["address"] or not gym["city"]: raise HTTPException(422,"Set the gym location before publishing a job")
+        key=db.execute("INSERT INTO gym_ads(gym_id,type,title,details,published,status) VALUES (?,?,?,?,?,?)",(user["gym_id"],"job",data.title.strip(),json.dumps(data.details),data.published,data.status)).lastrowid
         return {"id":key,"gym_id":user["gym_id"],**data.dict()}
 
 
 @app.put("/owner/ads/{ad_id}")
 def update_ad(ad_id:int,data:AdData,user=Depends(current_user)):
     require_role(user,"owner")
+    validate_job_ad(data)
     with database() as db:
-        result=db.execute("UPDATE gym_ads SET type=?,title=?,details=?,published=? WHERE id=? AND gym_id=?",(data.type,data.title.strip(),json.dumps(data.details),data.published,ad_id,user["gym_id"]))
+        result=db.execute("UPDATE gym_ads SET title=?,details=?,published=?,status=? WHERE id=? AND gym_id=? AND type='job'",(data.title.strip(),json.dumps(data.details),data.published,data.status,ad_id,user["gym_id"]))
         if not result.rowcount: raise HTTPException(404,"Advertisement unavailable")
         return {"id":ad_id,**data.dict()}
 
@@ -640,17 +1159,16 @@ def update_ad(ad_id:int,data:AdData,user=Depends(current_user)):
 def delete_ad(ad_id:int,user=Depends(current_user)):
     require_role(user,"owner")
     with database() as db:
-        if not db.execute("DELETE FROM gym_ads WHERE id=? AND gym_id=?",(ad_id,user["gym_id"])).rowcount: raise HTTPException(404,"Advertisement unavailable")
+        if not db.execute("UPDATE gym_ads SET status='archived',published=0 WHERE id=? AND gym_id=? AND type='job'",(ad_id,user["gym_id"])).rowcount: raise HTTPException(404,"Advertisement unavailable")
 
 
 @app.post("/ads/{ad_id}/apply",status_code=201)
 def apply_ad(ad_id:int,user=Depends(current_user)):
-    expected="job" if user["role"]=="trainer" else "membership" if user["role"]=="trainee" else None
-    if not expected: raise HTTPException(403,"This action is unavailable for your account")
+    if user["role"]!="trainer": raise HTTPException(403,"Only trainers can apply for jobs")
     with database() as db:
-        ad=db.execute("SELECT id,type FROM gym_ads WHERE id=? AND published=1",(ad_id,)).fetchone()
-        if not ad or ad["type"]!=expected: raise HTTPException(404,"Advertisement unavailable")
-        try: key=db.execute("INSERT INTO applications(ad_id,user_id,kind) VALUES (?,?,?)",(ad_id,user["id"],expected)).lastrowid
+        ad=db.execute("SELECT id,type FROM gym_ads WHERE id=? AND published=1 AND status='open'",(ad_id,)).fetchone()
+        if not ad or ad["type"]!="job": raise HTTPException(404,"Advertisement unavailable")
+        try: key=db.execute("INSERT INTO applications(ad_id,user_id,kind) VALUES (?,?,?)",(ad_id,user["id"],"job")).lastrowid
         except sqlite3.IntegrityError: raise HTTPException(409,"You already submitted a request")
         return {"id":key,"ad_id":ad_id,"status":"pending"}
 
@@ -675,7 +1193,7 @@ def decide_application(application_id:int,data:ApplicationDecision,user=Depends(
         row=db.execute("SELECT ap.*,u.role FROM applications ap JOIN gym_ads a ON a.id=ap.ad_id JOIN users u ON u.id=ap.user_id WHERE ap.id=? AND a.gym_id=?",(application_id,user["gym_id"])).fetchone()
         if not row: raise HTTPException(404,"Application unavailable")
         if data.status=="accepted":
-            assigned_forms=db.execute("SELECT id FROM forms WHERE gym_id=? AND role=? ORDER BY id DESC",(user["gym_id"],row["role"])).fetchall()
+            assigned_forms=db.execute("SELECT id FROM forms WHERE gym_id=? AND role=? AND archived=0 ORDER BY id DESC",(user["gym_id"],row["role"])).fetchall()
             if row["role"]=="trainee":
                 trainer=None
                 if data.trainer_id is not None:
