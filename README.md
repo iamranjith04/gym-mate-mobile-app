@@ -4,7 +4,7 @@ Gym Mate connects gym owners, trainers, and trainees through two Expo React Nati
 
 | Location | Purpose |
 | --- | --- |
-| `mobile/trainer/` | Gym registration, roster management, and coaching |
+| `mobile/trainer/` | Gym registration, member management, and coaching |
 | `mobile/trainee/` | Daily workout and diet, completion, and progress logs |
 | `mobile/shared/` | Shared screens, components, and API client |
 | `backend/` | FastAPI service and SQLite storage |
@@ -48,12 +48,21 @@ Use the local HTTP setup with test data. Use an HTTPS API and a managed onboardi
 ## Try the workflow
 
 1. Open Gym Mate Trainer and register a gym. This creates the owner account.
-2. Add a trainer with a name, email, and password. Add a trainee with their details and select their trainer.
-3. Sign in as the trainer. Open the assigned trainee, load a plan date, and save the workout, diet, or both.
-4. Sign in as the trainee in Gym Mate Trainee. The daily plan starts on the device's local date. Mark completed items and log weight or a progress note.
-5. In the Trainer app, refresh the trainee's history to see their completion and progress.
+2. Trainers and trainees can create independent accounts from their corresponding apps. In the owner workspace, create optional onboarding forms and add members; existing unassociated accounts with the same role are attached instead of duplicated. Multiple forms can be assigned and ordered. A trainer assignment is optional.
+3. Gym members complete assigned onboarding forms in order, can move back and forward, and resume saved answers after signing in again. Independent accounts can use the app without gym onboarding.
+5. Sign in as the trainer. Open the assigned trainee, load a plan date, and save the workout, diet, or both.
+6. Sign in as the trainee in Gym Mate Trainee. The daily plan starts on the device's local date. Mark completed items and log weight or a progress note.
+7. In the Trainer app, refresh the trainee's history to see their completion and progress.
 
-Owners set the initial sign-in credentials for the profiles they create. Each date supports one workout and diet plan and one progress entry. Sign-in lasts until app restart, sign-out, or server session expiry.
+Gyms store a searchable address and map point. Trainees can find gyms by radius, facilities, and membership price; trainers can find open gym jobs by radius. Gym discovery offers list and map views, address search, and current-location selection. Address lookup uses OpenStreetMap Nominatim and displays attribution. Searches are cached and rate-limited by the API to respect the [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/).
+
+Membership plans are managed by the gym and can be requested by trainees. Owners can edit or deactivate plans, members, onboarding forms, and gym details; archived and completed records and existing plan assignments are retained where needed for history. Owners can publish trainer jobs and review job applications or membership requests. Trainers can manage private reusable templates and assigned schedules. Each date still supports one legacy workout and diet plan and one progress entry. Sign-in lasts until app restart, sign-out, or server session expiry.
+
+For standalone Android builds, provide a restricted Google Maps API key through `GOOGLE_MAPS_API_KEY`. The key is added to the client application and should be restricted to the Android package name and signing certificate. Expo Go uses its own maps configuration. iOS uses the platform map provider.
+
+## Database upgrade
+
+The API initializes new tables at startup and upgrades existing tables in place. Existing gym accounts, credentials, sessions, plans, progress, forms, memberships, advertisements, and applications are retained. Existing assigned forms are copied into the ordered onboarding table. Historical membership purchases keep a snapshot of their plan details and price. Membership advertisements from earlier versions are no longer shown as listings; membership plans remain available through gym discovery. The database path remains controlled by `GYM_MATE_DB`.
 
 ## Checks
 
