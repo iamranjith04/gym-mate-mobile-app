@@ -90,7 +90,30 @@ async def lifespan(app):
                 gym_id INTEGER NOT NULL REFERENCES gyms, membership_id INTEGER REFERENCES memberships,
                 plan_name TEXT NOT NULL, duration_days INTEGER NOT NULL, price REAL NOT NULL,
                 benefits TEXT NOT NULL DEFAULT '', start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS gym_notifications (
+                id INTEGER PRIMARY KEY, gym_id INTEGER NOT NULL REFERENCES gyms,
+                owner_id INTEGER NOT NULL REFERENCES users, kind TEXT NOT NULL,
+                message TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}',
+                read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS workout_sessions (
+                id INTEGER PRIMARY KEY, trainee_id INTEGER NOT NULL REFERENCES users,
+                workout_date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+                notes TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS workout_exercises (
+                id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES workout_sessions ON DELETE CASCADE,
+                name TEXT NOT NULL, exercise_type TEXT NOT NULL DEFAULT 'weighted',
+                position INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS workout_sets (
+                id INTEGER PRIMARY KEY, exercise_id INTEGER NOT NULL REFERENCES workout_exercises ON DELETE CASCADE,
+                set_number INTEGER NOT NULL, weight_kg REAL, repetitions INTEGER,
+                duration_seconds INTEGER, completed INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS geocode_cache (
                 query TEXT PRIMARY KEY, result TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -150,6 +173,8 @@ async def lifespan(app):
         for name, declaration in (("benefits", "TEXT NOT NULL DEFAULT ''"), ("active", "INTEGER NOT NULL DEFAULT 1")):
             if name not in membership_columns:
                 db.execute(f"ALTER TABLE memberships ADD COLUMN {name} {declaration}")
+        enrollment_columns={row["name"] for row in db.execute("PRAGMA table_info(membership_enrollments)")}
+        if "status" not in enrollment_columns: db.execute("ALTER TABLE membership_enrollments ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
         form_columns={row["name"] for row in db.execute("PRAGMA table_info(forms)")}
         for name,declaration in (("description","TEXT NOT NULL DEFAULT ''"),("version","INTEGER NOT NULL DEFAULT 1"),("archived","INTEGER NOT NULL DEFAULT 0"),("previous_id","INTEGER")):
             if name not in form_columns: db.execute(f"ALTER TABLE forms ADD COLUMN {name} {declaration}")
@@ -160,6 +185,10 @@ async def lifespan(app):
             db.execute("ALTER TABLE gym_ads ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
         db.execute("CREATE INDEX IF NOT EXISTS idx_gyms_geo ON gyms(discoverable, active, location_lat, location_lon)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_job_ads_status ON gym_ads(type, published, status, gym_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_workout_trainee_date ON workout_sessions(trainee_id,workout_date,archived)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_workout_exercise_session ON workout_exercises(session_id,position)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_workout_sets_exercise ON workout_sets(exercise_id,set_number)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_gym_notifications_owner ON gym_notifications(owner_id,read,created_at)")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
         template_columns = {row["name"] for row in db.execute("PRAGMA table_info(plan_templates)")}
         if "instructions" not in template_columns:
@@ -374,6 +403,29 @@ class AssignedPlanData(BaseModel):
     template_id: Optional[int] = None
 
 
+class WorkoutSetData(BaseModel):
+    set_number: int = Field(ge=1, le=100)
+    weight_kg: Optional[float] = Field(default=None, ge=0, le=1500)
+    repetitions: Optional[int] = Field(default=None, ge=0, le=10000)
+    duration_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
+    completed: bool = False
+    notes: str = Field(default="", max_length=500)
+
+
+class WorkoutExerciseData(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    exercise_type: Literal["weighted", "bodyweight", "duration"] = "weighted"
+    sets: list[WorkoutSetData] = Field(default_factory=list, max_length=50)
+    notes: str = Field(default="", max_length=1000)
+
+
+class WorkoutSessionData(BaseModel):
+    workout_date: date
+    status: Literal["draft", "completed"] = "draft"
+    notes: str = Field(default="", max_length=4000)
+    exercises: list[WorkoutExerciseData] = Field(default_factory=list, max_length=100)
+
+
 def password_hash(password, salt=None):
     salt = salt or secrets.token_hex(16)
     digest = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=32768,
@@ -432,7 +484,8 @@ def current_user(request: Request, credentials: HTTPAuthorizationCredentials = D
             user = dict(user)
             if user["gym_id"] is not None:
                 with database() as db:
-                    pending = db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id = ? AND submitted = 0", (user["id"],)).fetchone()[0]
+                    pending = db.execute("""SELECT COUNT(*) FROM user_forms uf JOIN forms f ON f.id=uf.form_id
+                        WHERE uf.user_id=? AND f.gym_id=? AND uf.submitted=0""", (user["id"],user["gym_id"])).fetchone()[0]
                 user["forms_pending"] = pending
                 user["form_complete"] = pending == 0
                 if pending and not (request.url.path.startswith("/me/form") or request.url.path.startswith("/me/forms") or request.url.path in ("/login", "/logout")):
@@ -446,6 +499,21 @@ def require_role(user, role):
         raise HTTPException(403, "This action is unavailable for your account")
 
 
+def assign_forms(db,user_id,form_ids):
+    position=db.execute("SELECT COALESCE(MAX(position)+1,0) FROM user_forms WHERE user_id=?",(user_id,)).fetchone()[0]
+    for form_id in form_ids:
+        existing=db.execute("SELECT 1 FROM user_forms WHERE user_id=? AND form_id=?",(user_id,form_id)).fetchone()
+        if existing: continue
+        db.execute("INSERT INTO user_forms(user_id,form_id,position) VALUES (?,?,?)",(user_id,form_id,position))
+        position+=1
+
+
+def pending_form_count(db,user_id,gym_id):
+    if gym_id is None: return 0
+    return db.execute("""SELECT COUNT(*) FROM user_forms uf JOIN forms f ON f.id=uf.form_id
+        WHERE uf.user_id=? AND f.gym_id=? AND uf.submitted=0""",(user_id,gym_id)).fetchone()[0]
+
+
 def issue_session(db, user):
     now = int(time.time())
     token = secrets.token_urlsafe(32)
@@ -453,7 +521,7 @@ def issue_session(db, user):
     db.execute("INSERT INTO sessions VALUES (?, ?, ?)",
                (digest_token(token), user["id"], now + 86400))
     result = profile(user)
-    pending = db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id = ? AND submitted = 0", (user["id"],)).fetchone()[0]
+    pending = pending_form_count(db,user["id"],user["gym_id"])
     result["forms_pending"] = pending
     result["form_complete"] = pending == 0
     return {"token": token, "user": result}
@@ -483,6 +551,51 @@ def my_association(user=Depends(current_user)):
         gym=db.execute("SELECT id,name,address,city,state,postal_code,location_lat,location_lon FROM gyms WHERE id=?",(user["gym_id"],)).fetchone() if user["gym_id"] else None
         trainer=db.execute("SELECT id,name,email,member_code FROM users WHERE id=? AND gym_id=? AND role='trainer'",(user["trainer_id"],user["gym_id"])).fetchone() if user["trainer_id"] and user["gym_id"] else None
         return {"gym":dict(gym) if gym else None,"trainer":dict(trainer) if trainer else None}
+
+
+@app.post("/me/leave-gym")
+def leave_gym(user=Depends(current_user)):
+    if user["role"] not in ("trainer","trainee"):
+        raise HTTPException(403,"Only trainers and trainees can leave a gym")
+    if user["gym_id"] is None:
+        raise HTTPException(409,"You are not associated with a gym")
+    with database() as db:
+        gym_id=user["gym_id"]
+        owner=db.execute("SELECT id FROM users WHERE gym_id=? AND role='owner'",(gym_id,)).fetchone()
+        gym=db.execute("SELECT name FROM gyms WHERE id=?",(gym_id,)).fetchone()
+        if not owner or not gym: raise HTTPException(409,"Gym association is unavailable")
+        affected=[]
+        if user["role"]=="trainer":
+            affected=[dict(row) for row in db.execute("SELECT id,name FROM users WHERE gym_id=? AND role='trainee' AND trainer_id=? ORDER BY name",(gym_id,user["id"]))]
+            db.execute("UPDATE users SET trainer_id=NULL WHERE gym_id=? AND role='trainee' AND trainer_id=?",(gym_id,user["id"]))
+        else:
+            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",(user["id"],gym_id))
+        message=(f"Trainer {user['name']} left {gym['name']}; {len(affected)} trainee(s) need reassignment."
+                 if user["role"]=="trainer" else f"Trainee {user['name']} left {gym['name']}.")
+        details={"user_id":user["id"],"name":user["name"],"role":user["role"],"affected_trainees":affected}
+        db.execute("INSERT INTO gym_notifications(gym_id,owner_id,kind,message,details) VALUES (?,?,?,?,?)",
+            (gym_id,owner["id"],"member_left",message,json.dumps(details)))
+        db.execute("""UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,
+            membership_start=NULL,membership_end=NULL,form_id=NULL,form_submitted=1
+            WHERE id=? AND gym_id=?""",(user["id"],gym_id))
+        return {"left":True,"gym_id":gym_id,"affected_trainees":affected}
+
+
+@app.get("/owner/notifications")
+def owner_notifications(user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        return [dict(row,details=json.loads(row["details"])) for row in db.execute(
+            "SELECT * FROM gym_notifications WHERE owner_id=? ORDER BY created_at DESC,id DESC",(user["id"],))]
+
+
+@app.put("/owner/notifications/{notification_id}/read")
+def mark_owner_notification_read(notification_id:int,user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        result=db.execute("UPDATE gym_notifications SET read=1 WHERE id=? AND owner_id=?",(notification_id,user["id"]))
+        if not result.rowcount: raise HTTPException(404,"Notification unavailable")
+        return {"id":notification_id,"read":True}
 
 
 def gym_payload(row):
@@ -672,7 +785,7 @@ def decide_membership_request(request_id:int,data:MembershipRequestDecision,user
                      plan["benefits"],start.isoformat(),end.isoformat()))
             db.execute("UPDATE users SET gym_id=?,trainer_id=? WHERE id=?",(user["gym_id"],data.trainer_id,row["user_id"]))
             forms=db.execute("SELECT id FROM forms WHERE gym_id=? AND role='trainee' AND archived=0 ORDER BY id DESC",(user["gym_id"],)).fetchall()
-            for position,form in enumerate(forms): db.execute("INSERT OR IGNORE INTO user_forms(user_id,form_id,position) VALUES (?,?,?)",(row["user_id"],form["id"],position))
+            assign_forms(db,row["user_id"],[form["id"] for form in forms])
             db.execute("UPDATE users SET form_id=?,form_submitted=? WHERE id=?",(forms[0]["id"] if forms else None,int(not forms),row["user_id"]))
         db.execute("UPDATE membership_requests SET status=? WHERE id=?",(data.status,request_id))
         return {"id":request_id,"status":data.status}
@@ -718,7 +831,7 @@ def members(user=Depends(current_user)):
             for row in rows:
                 item = profile(row, include_answers=True)
                 assigned = db.execute("""SELECT uf.form_id,uf.position,uf.answers,uf.submitted,f.name,f.fields
-                    FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? ORDER BY uf.position""",(row["id"],)).fetchall()
+                    FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? AND f.gym_id=? ORDER BY uf.position""",(row["id"],user["gym_id"])).fetchall()
                 item["forms"] = [{"id":a["form_id"],"position":a["position"],"name":a["name"],"answers":json.loads(a["answers"] or "{}"),"submitted":bool(a["submitted"]),"fields":json.loads(a["fields"])} for a in assigned]
                 item["forms_pending"] = sum(not a["submitted"] for a in assigned)
                 item["form_complete"] = item["forms_pending"] == 0
@@ -782,17 +895,15 @@ def add_member(data: Member, user=Depends(current_user)):
             member = create_user(db, data, user["gym_id"], data.role, trainer_id, data.details,
                                  form_ids[0] if form_ids else None, data.membership_id,
                                  membership_start, membership_end)
-        for position, form_id in enumerate(form_ids):
-            db.execute("INSERT INTO user_forms(user_id,form_id,position) VALUES (?,?,?)",
-                       (member["id"], form_id, position))
+        assign_forms(db,member["id"],form_ids)
         if membership is not None:
             db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
                 price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
                 (member["id"],user["gym_id"],membership["id"],membership["name"],membership["duration_days"],
                  membership["price"],membership["benefits"],membership_start,membership_end))
         result = profile(member)
-        result["forms_pending"] = len(form_ids)
-        result["form_complete"] = not form_ids
+        result["forms_pending"] = pending_form_count(db,member["id"],user["gym_id"])
+        result["form_complete"] = result["forms_pending"] == 0
         return result
 
 
@@ -852,6 +963,8 @@ def remove_member(member_id:int,user=Depends(current_user)):
         if not member: raise HTTPException(404,"Member unavailable")
         if member["role"]=="trainer":
             db.execute("UPDATE users SET trainer_id=NULL WHERE gym_id=? AND trainer_id=?",(user["gym_id"],member_id))
+        if member["role"]=="trainee":
+            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",(member_id,user["gym_id"]))
         db.execute("UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,membership_start=NULL,membership_end=NULL,form_id=NULL,form_submitted=1 WHERE id=?",(member_id,))
 
 
@@ -913,8 +1026,16 @@ def archive_form(form_id:int,user=Depends(current_user)):
     with database() as db:
         result=db.execute("UPDATE forms SET archived=1 WHERE id=? AND gym_id=? AND archived=0",(form_id,user["gym_id"]))
         if not result.rowcount: raise HTTPException(404,"Form unavailable")
-        db.execute("UPDATE user_forms SET submitted=1 WHERE form_id=? AND submitted=0",(form_id,))
-        db.execute("UPDATE users SET form_submitted=1 WHERE id IN (SELECT user_id FROM user_forms WHERE form_id=?) AND NOT EXISTS (SELECT 1 FROM user_forms uf WHERE uf.user_id=users.id AND uf.submitted=0)",(form_id,))
+
+
+@app.post("/forms/{form_id}/restore")
+def restore_form(form_id:int,user=Depends(current_user)):
+    require_role(user,"owner")
+    with database() as db:
+        result=db.execute("UPDATE forms SET archived=0 WHERE id=? AND gym_id=? AND archived=1",(form_id,user["gym_id"]))
+        if not result.rowcount: raise HTTPException(404,"Archived form unavailable")
+        row=db.execute("SELECT * FROM forms WHERE id=?",(form_id,)).fetchone()
+        return dict(row,fields=json.loads(row["fields"]))
 
 
 @app.get("/memberships")
@@ -1093,7 +1214,7 @@ def discover_ads(user=Depends(current_user)):
     with database() as db:
         query="""SELECT a.*,g.name AS gym_name,g.address,g.city,g.state,g.location_lat,g.location_lon
             FROM gym_ads a JOIN gyms g ON g.id=a.gym_id WHERE a.type='job' AND a.published=1 AND a.status='open'
-            AND g.active=1 AND g.discoverable=1"""
+            AND g.active=1"""
         return [dict(row, details=json.loads(row["details"])) for row in db.execute(query+" ORDER BY a.created_at DESC")]
 
 
@@ -1107,7 +1228,7 @@ def discover_jobs(latitude:float=Query(ge=-90,le=90),longitude:float=Query(ge=-1
     with database() as db:
         rows=db.execute("""SELECT a.*,g.name AS gym_name,g.location_lat,g.location_lon,g.address,g.city,g.state
             FROM gym_ads a JOIN gyms g ON g.id=a.gym_id WHERE a.type='job' AND a.published=1 AND a.status='open'
-            AND g.active=1 AND g.discoverable=1 AND g.location_lat BETWEEN ? AND ? AND """+lon_sql,
+            AND g.active=1 AND g.location_lat BETWEEN ? AND ? AND """+lon_sql,
             [max(-90,latitude-lat_delta),min(90,latitude+lat_delta),*lon_args]).fetchall()
         results=[]
         for row in rows:
@@ -1200,9 +1321,7 @@ def decide_application(application_id:int,data:ApplicationDecision,user=Depends(
                     trainer=db.execute("SELECT id FROM users WHERE id=? AND gym_id=? AND role='trainer'",(data.trainer_id,user["gym_id"])).fetchone()
                     if not trainer: raise HTTPException(422,"Assign a trainer from your gym")
             db.execute("UPDATE users SET gym_id=?,trainer_id=? WHERE id=?",(user["gym_id"],data.trainer_id if row["role"]=="trainee" else None,row["user_id"]))
-            db.execute("DELETE FROM user_forms WHERE user_id=?",(row["user_id"],))
-            for position,form in enumerate(assigned_forms):
-                db.execute("INSERT INTO user_forms(user_id,form_id,position) VALUES (?,?,?)",(row["user_id"],form["id"],position))
+            assign_forms(db,row["user_id"],[form["id"] for form in assigned_forms])
             db.execute("UPDATE users SET form_id=?,form_submitted=? WHERE id=?",(assigned_forms[0]["id"] if assigned_forms else None,int(not assigned_forms),row["user_id"]))
         db.execute("UPDATE applications SET status=? WHERE id=?",(data.status,application_id))
         return {"id":application_id,"status":data.status}
@@ -1245,16 +1364,18 @@ def validate_answers(form, answers, enforce_required=True):
 def get_my_form(user=Depends(current_user)):
     with database() as db:
         assignment = db.execute("""SELECT uf.*,f.name,f.fields FROM user_forms uf JOIN forms f ON f.id=uf.form_id
-            WHERE uf.user_id=? AND uf.submitted=0 ORDER BY uf.position LIMIT 1""", (user["id"],)).fetchone()
+            WHERE uf.user_id=? AND f.gym_id=? AND uf.submitted=0 ORDER BY uf.position LIMIT 1""", (user["id"],user["gym_id"])).fetchone()
         if assignment:
             return {"form": {"id": assignment["form_id"], "name": assignment["name"], "fields": json.loads(assignment["fields"])},
                     "answers": json.loads(assignment["answers"] or "{}"),
-                    "progress": {"current": db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id=? AND (submitted=1 OR position < ?)", (user["id"], assignment["position"])).fetchone()[0] + 1,
-                                 "total": db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id=?", (user["id"],)).fetchone()[0]}}
+                    "progress": {"current": db.execute("""SELECT COUNT(*) FROM user_forms uf JOIN forms f ON f.id=uf.form_id
+                        WHERE uf.user_id=? AND f.gym_id=? AND (uf.submitted=1 OR uf.position < ?)""", (user["id"],user["gym_id"],assignment["position"])).fetchone()[0] + 1,
+                                 "total": db.execute("SELECT COUNT(*) FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? AND f.gym_id=?", (user["id"],user["gym_id"])).fetchone()[0]}}
         if not user["form_id"]:
             return {"form": None, "answers": {}}
         form = db.execute("SELECT * FROM forms WHERE id = ? AND gym_id = ?",
-                          (user["form_id"], user["gym_id"])).fetchone()
+                          (user["form_id"], user["gym_id"])).fetchone() if user["gym_id"] else None
+        if not form: return {"form":None,"answers":{}}
         return {"form": dict(form, fields=json.loads(form["fields"])),
                 "answers": json.loads(user["form_answers"] or "{}")}
 
@@ -1263,7 +1384,7 @@ def get_my_form(user=Depends(current_user)):
 def list_my_forms(user=Depends(current_user)):
     with database() as db:
         rows=db.execute("""SELECT uf.form_id,uf.position,uf.answers,uf.submitted,f.name,f.fields
-            FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? ORDER BY uf.position""",(user["id"],))
+            FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? AND f.gym_id=? ORDER BY uf.position""",(user["id"],user["gym_id"]))
         items=[{"id":r["form_id"],"position":r["position"],"name":r["name"],"fields":json.loads(r["fields"]),"answers":json.loads(r["answers"] or "{}"),"submitted":bool(r["submitted"])} for r in rows]
         return {"forms":items,"completed":sum(item["submitted"] for item in items),"total":len(items)}
 
@@ -1271,14 +1392,15 @@ def list_my_forms(user=Depends(current_user)):
 @app.put("/me/forms/{form_id}")
 def save_assigned_form(form_id:int,data:FormSubmission,user=Depends(current_user)):
     with database() as db:
-        row=db.execute("SELECT uf.position,uf.submitted,f.fields FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? AND uf.form_id=?",(user["id"],form_id)).fetchone()
+        row=db.execute("SELECT uf.position,uf.submitted,f.fields FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? AND uf.form_id=? AND f.gym_id=?",(user["id"],form_id,user["gym_id"])).fetchone()
         if not row: raise HTTPException(404,"Assigned form unavailable")
         validate_answers({"fields":row["fields"]},data.answers,enforce_required=not data.draft)
         if not data.draft and not row["submitted"]:
-            previous=db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id=? AND position<? AND submitted=0",(user["id"],row["position"])).fetchone()[0]
+            previous=db.execute("""SELECT COUNT(*) FROM user_forms uf JOIN forms f ON f.id=uf.form_id
+                WHERE uf.user_id=? AND f.gym_id=? AND uf.position<? AND uf.submitted=0""",(user["id"],user["gym_id"],row["position"])).fetchone()[0]
             if previous: raise HTTPException(409,"Complete forms in order")
         db.execute("UPDATE user_forms SET answers=?,submitted=? WHERE user_id=? AND form_id=?",(json.dumps(data.answers),int(row["submitted"] or not data.draft),user["id"],form_id))
-        remaining=db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id=? AND submitted=0",(user["id"],)).fetchone()[0]
+        remaining=pending_form_count(db,user["id"],user["gym_id"])
         return {"form_complete":remaining==0,"forms_pending":remaining}
 
 
@@ -1286,18 +1408,18 @@ def save_assigned_form(form_id:int,data:FormSubmission,user=Depends(current_user
 def submit_my_form(data: FormSubmission, user=Depends(current_user)):
     with database() as db:
         assignment = db.execute("""SELECT uf.form_id,f.fields FROM user_forms uf JOIN forms f ON f.id=uf.form_id
-            WHERE uf.user_id=? AND uf.submitted=0 ORDER BY uf.position LIMIT 1""", (user["id"],)).fetchone()
+            WHERE uf.user_id=? AND f.gym_id=? AND uf.submitted=0 ORDER BY uf.position LIMIT 1""", (user["id"],user["gym_id"])).fetchone()
         if assignment:
             if data.form_id is not None and data.form_id != assignment["form_id"]:
                 raise HTTPException(409, "Complete forms in the assigned order")
             validate_answers({"fields": assignment["fields"]}, data.answers)
             db.execute("UPDATE user_forms SET answers=?,submitted=1 WHERE user_id=? AND form_id=?",
                        (json.dumps(data.answers), user["id"], assignment["form_id"]))
-            remaining = db.execute("SELECT COUNT(*) FROM user_forms WHERE user_id=? AND submitted=0", (user["id"],)).fetchone()[0]
+            remaining = pending_form_count(db,user["id"],user["gym_id"])
             db.execute("UPDATE users SET form_answers=?,form_submitted=? WHERE id=?",
                        (json.dumps(data.answers), int(remaining == 0), user["id"]))
             return {"form_complete": remaining == 0, "forms_pending": remaining}
-        if not user["form_id"]:
+        if not user["form_id"] or not user["gym_id"]:
             return {"form_complete": True}
         form = db.execute("SELECT * FROM forms WHERE id = ? AND gym_id = ?",
                           (user["form_id"], user["gym_id"])).fetchone()
@@ -1324,6 +1446,149 @@ def read_plan(db, trainee_id, day):
     if not row:
         return None
     return dict(row, workout_done=bool(row["workout_done"]), diet_done=bool(row["diet_done"]))
+
+
+def validate_workout_session(data):
+    completed_sets=0
+    for exercise in data.exercises:
+        if not exercise.name.strip(): raise HTTPException(422,"Exercise name is required")
+        if len({item.set_number for item in exercise.sets})!=len(exercise.sets):
+            raise HTTPException(422,"Set numbers must be unique within an exercise")
+        for item in exercise.sets:
+            if item.completed:
+                completed_sets+=1
+                if exercise.exercise_type=="weighted" and (item.weight_kg is None or not item.repetitions):
+                    raise HTTPException(422,"Completed weighted sets require weight and repetitions")
+                if exercise.exercise_type=="bodyweight" and not item.repetitions:
+                    raise HTTPException(422,"Completed bodyweight sets require repetitions")
+                if exercise.exercise_type=="duration" and not item.duration_seconds:
+                    raise HTTPException(422,"Completed timed sets require a duration")
+    if data.status=="completed" and not completed_sets:
+        raise HTTPException(422,"Complete at least one set before finishing the session")
+
+
+def workout_session_payload(db,session):
+    exercises=[]
+    for exercise in db.execute("SELECT * FROM workout_exercises WHERE session_id=? ORDER BY position,id",(session["id"],)):
+        sets=[dict(row,completed=bool(row["completed"])) for row in db.execute(
+            "SELECT * FROM workout_sets WHERE exercise_id=? ORDER BY set_number,id",(exercise["id"],))]
+        exercises.append(dict(exercise,sets=sets))
+    return dict(session,exercises=exercises)
+
+
+def write_workout_session(db,trainee_id,data,session_id=None):
+    validate_workout_session(data)
+    if session_id is None:
+        key=db.execute("INSERT INTO workout_sessions(trainee_id,workout_date,status,notes) VALUES (?,?,?,?)",
+            (trainee_id,data.workout_date.isoformat(),data.status,data.notes.strip())).lastrowid
+    else:
+        result=db.execute("UPDATE workout_sessions SET workout_date=?,status=?,notes=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND trainee_id=? AND archived=0",
+            (data.workout_date.isoformat(),data.status,data.notes.strip(),session_id,trainee_id))
+        if not result.rowcount: raise HTTPException(404,"Workout session unavailable")
+        key=session_id
+        db.execute("DELETE FROM workout_exercises WHERE session_id=?",(key,))
+    for position,exercise in enumerate(data.exercises):
+        exercise_id=db.execute("INSERT INTO workout_exercises(session_id,name,exercise_type,position,notes) VALUES (?,?,?,?,?)",
+            (key,exercise.name.strip(),exercise.exercise_type,position,exercise.notes.strip())).lastrowid
+        for item in exercise.sets:
+            db.execute("""INSERT INTO workout_sets(exercise_id,set_number,weight_kg,repetitions,duration_seconds,completed,notes)
+                VALUES (?,?,?,?,?,?,?)""",(exercise_id,item.set_number,item.weight_kg,item.repetitions,item.duration_seconds,int(item.completed),item.notes.strip()))
+    return workout_session_payload(db,db.execute("SELECT * FROM workout_sessions WHERE id=?",(key,)).fetchone())
+
+
+@app.get("/workout-sessions")
+def list_workout_sessions(trainee_id:Optional[int]=None,date_from:Optional[date]=None,date_to:Optional[date]=None,
+    exercise:Optional[str]=None,user=Depends(current_user)):
+    if user["role"]=="trainee":
+        if trainee_id is not None and trainee_id!=user["id"]: raise HTTPException(404,"Workout history unavailable")
+        target=user["id"]
+    elif user["role"]=="trainer" and trainee_id is not None:
+        with database() as db: check_trainee(db,user,trainee_id)
+        target=trainee_id
+    else: raise HTTPException(403,"Workout history is unavailable for this account")
+    if date_from and date_to and date_from>date_to: raise HTTPException(422,"Start date must be on or before end date")
+    clauses=["trainee_id=?","archived=0"];args=[target]
+    if date_from: clauses.append("workout_date>=?");args.append(date_from.isoformat())
+    if date_to: clauses.append("workout_date<=?");args.append(date_to.isoformat())
+    with database() as db:
+        sessions=db.execute("SELECT * FROM workout_sessions WHERE "+" AND ".join(clauses)+" ORDER BY workout_date DESC,id DESC",args).fetchall()
+        payload=[workout_session_payload(db,item) for item in sessions]
+        if exercise:
+            needle=exercise.casefold()
+            payload=[dict(item,exercises=[part for part in item["exercises"] if needle in part["name"].casefold()])
+                for item in payload if any(needle in part["name"].casefold() for part in item["exercises"])]
+        return payload
+
+
+@app.post("/workout-sessions",status_code=201)
+def create_workout_session(data:WorkoutSessionData,user=Depends(current_user)):
+    require_role(user,"trainee")
+    with database() as db: return write_workout_session(db,user["id"],data)
+
+
+@app.put("/workout-sessions/{session_id}")
+def update_workout_session(session_id:int,data:WorkoutSessionData,user=Depends(current_user)):
+    require_role(user,"trainee")
+    with database() as db: return write_workout_session(db,user["id"],data,session_id)
+
+
+@app.delete("/workout-sessions/{session_id}",status_code=204)
+def archive_workout_session(session_id:int,user=Depends(current_user)):
+    require_role(user,"trainee")
+    with database() as db:
+        result=db.execute("UPDATE workout_sessions SET archived=1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND trainee_id=? AND archived=0",(session_id,user["id"]))
+        if not result.rowcount: raise HTTPException(404,"Workout session unavailable")
+
+
+@app.get("/workout-progress")
+def workout_progress(trainee_id:Optional[int]=None,exercise:Optional[str]=None,date_from:Optional[date]=None,
+    date_to:Optional[date]=None,user=Depends(current_user)):
+    if user["role"]=="trainee":
+        if trainee_id is not None and trainee_id!=user["id"]: raise HTTPException(404,"Workout progress unavailable")
+        target=user["id"]
+    elif user["role"]=="trainer" and trainee_id is not None:
+        with database() as db: check_trainee(db,user,trainee_id)
+        target=trainee_id
+    else: raise HTTPException(403,"Workout progress is unavailable for this account")
+    if date_from and date_to and date_from>date_to: raise HTTPException(422,"Start date must be on or before end date")
+    sessions=list_workout_sessions(target,date_from,date_to,exercise,user)
+    sessions=[item for item in sessions if item["status"]=="completed" or any(
+        entry["completed"] for ex in item["exercises"] for entry in ex["sets"])]
+    weekly={};monthly={}
+    for item in sessions:
+        workout_day=date.fromisoformat(item["workout_date"])
+        iso=workout_day.isocalendar();week=f"{iso.year}-W{iso.week:02d}";month=workout_day.strftime("%Y-%m")
+        weekly[week]=weekly.get(week,0)+1;monthly[month]=monthly.get(month,0)+1
+    histories={}
+    for session in sessions:
+        for item in session["exercises"]:
+            key=item["name"].strip().casefold()
+            metric=histories.setdefault(key,{"exercise":item["name"],"history":[]})
+            done=[entry for entry in item["sets"] if entry["completed"]]
+            daily=next((entry for entry in metric["history"] if entry["date"]==session["workout_date"]),None)
+            if daily is None:
+                daily={"date":session["workout_date"],"max_weight_kg":0,"total_repetitions":0,
+                    "completed_sets":0,"volume":0,"duration_seconds":0}
+                metric["history"].append(daily)
+            daily["max_weight_kg"]=max(daily["max_weight_kg"],max((entry["weight_kg"] or 0 for entry in done),default=0))
+            daily["total_repetitions"]+=sum(entry["repetitions"] or 0 for entry in done)
+            daily["completed_sets"]+=len(done)
+            daily["volume"]=round(daily["volume"]+sum((entry["weight_kg"] or 0)*(entry["repetitions"] or 0) for entry in done),2)
+            daily["duration_seconds"]+=sum(entry["duration_seconds"] or 0 for entry in done)
+    results=[]
+    for metric in histories.values():
+        rows=sorted(metric["history"],key=lambda item:item["date"])
+        metric["history"]=rows
+        metric["max_weight_kg"]=max((item["max_weight_kg"] for item in rows),default=0)
+        metric["total_repetitions"]=sum(item["total_repetitions"] for item in rows)
+        metric["completed_sets"]=sum(item["completed_sets"] for item in rows)
+        metric["total_volume"]=round(sum(item["volume"] for item in rows),2)
+        metric["session_count"]=len(rows)
+        metric["weight_change_kg"]=round(rows[-1]["max_weight_kg"]-rows[0]["max_weight_kg"],2) if len(rows)>1 else 0
+        results.append(metric)
+    return {"exercises":sorted(results,key=lambda item:item["exercise"].casefold()),"session_count":len(sessions),
+        "weekly_activity":[{"period":key,"sessions":value} for key,value in sorted(weekly.items())],
+        "monthly_activity":[{"period":key,"sessions":value} for key,value in sorted(monthly.items())]}
 
 
 @app.get("/trainees/{trainee_id}/plans/{day}")

@@ -35,6 +35,61 @@ function Field({ label, value, onChangeText, multiline, ...props }) {
   );
 }
 
+function TagEditor({label,values,onChange,placeholder='Add an item'}) {
+  const [draft,setDraft]=useState('');
+  function add(){const value=draft.trim();if(value&&!values.some(item=>item.toLowerCase()===value.toLowerCase()))onChange([...values,value]);setDraft('');}
+  return <View style={styles.field}><Text style={styles.label}>{label}</Text><View style={styles.row}>
+    {values.map((item,index)=><View key={item+index} style={styles.tag}><Text style={styles.tagText}>{item}</Text><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${item}`} onPress={()=>onChange(values.filter((_,at)=>at!==index))}><Text style={styles.tagRemove}>×</Text></Pressable></View>)}
+  </View><View style={styles.inlineInput}><TextInput accessibilityLabel={label} value={draft} onChangeText={setDraft} placeholder={placeholder} placeholderTextColor={palette.muted} onSubmitEditing={add} returnKeyType="done" style={[styles.input,{flex:1}]}/><Button label="Add" secondary onPress={add}/></View></View>;
+}
+
+function StringListEditor({label,values,onChange,placeholder='Enter a value'}) {
+  return <View style={styles.field}><Text style={styles.label}>{label}</Text>{values.map((value,index)=><View key={index} style={styles.inlineInput}>
+    <TextInput accessibilityLabel={`${label} ${index+1}`} value={value} onChangeText={text=>onChange(values.map((item,at)=>at===index?text:item))} placeholder={placeholder} placeholderTextColor={palette.muted} style={[styles.input,{flex:1}]}/>
+    <Pressable accessibilityRole="button" accessibilityLabel={`Remove ${label} ${index+1}`} onPress={()=>onChange(values.filter((_,at)=>at!==index))} style={styles.iconButton}><Text style={styles.iconText}>−</Text></Pressable>
+  </View>)}<Button label="Add item" secondary onPress={()=>onChange([...values,''])}/></View>;
+}
+
+function normalizeSchedule(schedule) {
+  const source=schedule&&typeof schedule==='object'&&!Array.isArray(schedule)?schedule:{};
+  const days=Object.entries(source).map(([name,detail])=>{
+    const value=detail&&typeof detail==='object'&&!Array.isArray(detail)?detail:{workout:detail};
+    const workout=Array.isArray(value.workout)?value.workout:value.workout?[value.workout]:[];
+    const diet=Array.isArray(value.diet)?value.diet:value.diet?[value.diet]:[];
+    return [name,{workout:workout.map(item=>typeof item==='string'?{exercise:item,sets:3,reps:10,weight:'',duration:'',kind:'weighted',notes:''}:{exercise:item.exercise||item.name||'',sets:item.sets??3,reps:item.reps??10,weight:item.weight??'',duration:item.duration??'',kind:item.kind||'weighted',notes:item.notes||item.instructions||''}),diet:diet.map(item=>typeof item==='string'?{meal:item,foods:[item],quantity:'',notes:''}:{meal:item.meal||item.meal_type||item.type||'',foods:Array.isArray(item.foods)?item.foods:item.food?[String(item.food)]:Array.isArray(item.items)?item.items:[],quantity:item.quantity||'',notes:item.notes||item.instructions||''}),rest_day:!!value.rest_day}];
+  });
+  return Object.fromEntries(days.length?days:[['Day 1',{workout:[],diet:[],rest_day:false}]]);
+}
+
+function serializeSchedule(schedule) {
+  return Object.fromEntries(Object.entries(normalizeSchedule(schedule)).map(([day,detail])=>[day,{
+    rest_day:detail.rest_day,
+    workout:detail.workout.map(item=>({exercise:item.exercise.trim(),kind:item.kind,sets:Number(item.sets)||0,reps:Number(item.reps)||0,
+      weight:item.kind==='bodyweight'?null:item.weight===''?null:Number(item.weight),duration:item.duration===''?null:Number(item.duration),notes:(item.notes||'').trim()})).filter(item=>item.exercise),
+    diet:detail.diet.map(item=>({meal:item.meal.trim(),foods:(item.foods||[]).map(value=>value.trim()).filter(Boolean),quantity:(item.quantity||'').trim(),notes:(item.notes||'').trim()})).filter(item=>item.meal||item.foods.length),
+  }]));
+}
+
+function ScheduleEditor({value,onChange}) {
+  const days=Object.entries(normalizeSchedule(value));
+  function update(day,change){onChange({...normalizeSchedule(value),[day]:{...normalizeSchedule(value)[day],...change}});}
+  return <View style={styles.field}><Text style={styles.label}>Weekly workout and diet schedule</Text>
+    {days.map(([day,detail],dayIndex)=><View key={day} style={styles.scheduleDay}><View style={styles.row}><Text style={[styles.label,{flex:1}]}>{day}</Text><Button label={detail.rest_day?'Rest day':'Training day'} secondary={!detail.rest_day} onPress={()=>update(day,{rest_day:!detail.rest_day})}/><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${day}`} style={styles.iconButton} onPress={()=>onChange(Object.fromEntries(days.filter(([name])=>name!==day)))}><Text style={styles.iconText}>×</Text></Pressable></View>
+      {!detail.rest_day&&<><Text style={styles.label}>Workout</Text>{detail.workout.map((item,index)=><View key={index} style={styles.record}>
+        <Field label="Exercise" value={item.exercise} onChangeText={exercise=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,exercise}:entry)})}/>
+        <View style={styles.row}>{[['weighted','Weights'],['bodyweight','Bodyweight'],['duration','Timed']].map(([kind,title])=><Button key={kind} label={title} secondary={item.kind!==kind} onPress={()=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,kind}:entry)})}/>)}</View>
+        {item.kind==='duration'?<Field label="Duration (minutes)" value={String(item.duration||'')} onChangeText={duration=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,duration}:entry)})} keyboardType="decimal-pad"/>:<View style={styles.row}><Field label="Sets" value={String(item.sets??'')} onChangeText={sets=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,sets}:entry)})} keyboardType="number-pad"/><Field label="Repetitions" value={String(item.reps??'')} onChangeText={reps=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,reps}:entry)})} keyboardType="number-pad"/>{item.kind!=='bodyweight'&&<Field label="Target weight (kg)" value={String(item.weight||'')} onChangeText={weight=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,weight}:entry)})} keyboardType="decimal-pad"/>}</View>}
+        <Field label="Notes" value={item.notes||''} onChangeText={notes=>update(day,{workout:detail.workout.map((entry,at)=>at===index?{...entry,notes}:entry)})}/><Button label="Remove exercise" secondary onPress={()=>update(day,{workout:detail.workout.filter((_,at)=>at!==index)})}/>
+      </View>)}<Button label="Add exercise" secondary onPress={()=>update(day,{workout:[...detail.workout,{exercise:'',sets:3,reps:10,weight:'',duration:'',kind:'weighted'}]})}/>
+        <Text style={styles.label}>Meals</Text>{detail.diet.map((item,index)=><View key={index} style={styles.record}><Field label="Meal" value={item.meal} onChangeText={meal=>update(day,{diet:detail.diet.map((entry,at)=>at===index?{...entry,meal}:entry)})}/>
+          <StringListEditor label="Foods" values={item.foods||[]} onChange={foods=>update(day,{diet:detail.diet.map((entry,at)=>at===index?{...entry,foods}:entry)})} placeholder="Add food"/>
+          <Field label="Serving or quantity" value={item.quantity||''} onChangeText={quantity=>update(day,{diet:detail.diet.map((entry,at)=>at===index?{...entry,quantity}:entry)})}/><Field label="Meal notes" value={item.notes||''} onChangeText={notes=>update(day,{diet:detail.diet.map((entry,at)=>at===index?{...entry,notes}:entry)})}/><Button label="Remove meal" secondary onPress={()=>update(day,{diet:detail.diet.filter((_,at)=>at!==index)})}/></View>)}<Button label="Add meal" secondary onPress={()=>update(day,{diet:[...detail.diet,{meal:'',foods:[],quantity:'',notes:''}]})}/>
+      </>}
+    </View>)}
+    <Button label="Add day" secondary onPress={()=>{const current=normalizeSchedule(value);let n=Object.keys(current).length+1;while(current[`Day ${n}`])n++;onChange({...current,[`Day ${n}`]:{workout:[],diet:[],rest_day:false}});}}/>
+  </View>;
+}
+
 function LocationPicker({value,onChange,request,label='Search an address or city',showAddressFields=false}) {
   const [query,setQuery]=useState('');const [error,setError]=useState('');const [busy,setBusy]=useState(false);
   const center=value?.latitude!=null?{latitude:value.latitude,longitude:value.longitude}:{latitude:20.5937,longitude:78.9629};
@@ -217,12 +272,14 @@ function MemberList({ request, owner }) {
   if (selected) {
     return (
       <>
-        <Button label="Back to trainees" secondary onPress={() => setSelected(null)} />
+                <Button label="Back to trainees" secondary onPress={() => setSelected(null)} />
         <Text style={styles.heading}>{selected.name}</Text>
         {!!selected.details && <Text style={styles.body}>{selected.details}</Text>}
         <DailyPlan request={request} traineeId={selected.id} trainer />
         <TemplateAssigner request={request} traineeId={selected.id} />
         <History request={request} traineeId={selected.id} />
+        <WorkoutTracker request={request} traineeId={selected.id} readOnly />
+        <WorkoutAnalytics request={request} traineeId={selected.id} readOnly />
       </>
     );
   }
@@ -299,8 +356,8 @@ function MemberForm({ request, trainers, onAdded }) {
       <Field label="Email" value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" />
       <Field label="Sign-in password" value={password} onChangeText={setPassword} secureTextEntry />
       <Text style={styles.label}>Onboarding forms · tap in the order they should appear</Text>
-      {forms.filter(form => form.role === role).length === 0 && <Text style={styles.body}>No {role} forms yet. This profile can join without onboarding forms.</Text>}
-      {forms.filter(form => form.role === role).map(form => (
+      {forms.filter(form => form.role === role && !form.archived).length === 0 && <Text style={styles.body}>No active {role} forms yet. This profile can join without onboarding forms.</Text>}
+      {forms.filter(form => form.role === role && !form.archived).map(form => (
         <View key={form.id} style={styles.row}><Button label={form.name + (formIds.includes(form.id) ? ` · ${formIds.indexOf(form.id) + 1}` : '')}
           secondary={!formIds.includes(form.id)} onPress={() => setFormIds(current => current.includes(form.id) ? current.filter(id => id !== form.id) : [...current, form.id])} />
           {formIds.includes(form.id) && <Button label="↑" secondary disabled={formIds.indexOf(form.id) === 0} onPress={() => setFormIds(current => { const at=current.indexOf(form.id); if (!at) return current; const next=[...current]; [next[at-1],next[at]]=[next[at],next[at-1]]; return next; })} />}
@@ -339,7 +396,7 @@ function OwnerDashboard({ request, page, setPage }) {
   useEffect(() => { action.run(load); }, [request]);
   const trainers = members.filter(member => member.role === 'trainer');
   const trainees = members.filter(member => member.role === 'trainee');
-  const title = { trainers: 'Trainers', trainees: 'Trainees', profiles: 'Create profile', forms: 'Form builder', memberships: 'Gym memberships', ads: 'Trainer job listings', requests: 'Requests', gym: 'Gym profile' }[page];
+  const title = { trainers: 'Trainers', trainees: 'Trainees', profiles: 'Create profile', forms: 'Form builder', memberships: 'Gym memberships', ads: 'Trainer job listings', requests: 'Requests', notifications:'Gym notifications', gym: 'Gym profile' }[page];
 
   return <>
     <Text style={styles.heading}>{title}</Text>
@@ -361,7 +418,7 @@ function OwnerDashboard({ request, page, setPage }) {
         <Pressable accessibilityRole="button" accessibilityLabel={`Manage ${member.name}`} onPress={()=>setEditingMember(member)} style={styles.overflowButton}><Text style={styles.overflowText}>⋯</Text></Pressable>
       </Card>)}
       {(page === 'trainers' ? trainers : trainees).length === 0 && !action.busy && <Text style={styles.body}>No {page} yet. Use Add member to create the first profile.</Text>}
-    </> : page === 'gym' ? <GymProfileManager request={request} /> : page === 'ads' ? <OwnerAds request={request} /> : page === 'requests' ? <OwnerRequests request={request} /> : page === 'profiles' ? <MemberForm request={request} trainers={trainers} onAdded={member => {
+    </> : page === 'gym' ? <GymProfileManager request={request} /> : page === 'notifications' ? <NotificationsPanel request={request}/> : page === 'ads' ? <OwnerAds request={request} /> : page === 'requests' ? <OwnerRequests request={request} /> : page === 'profiles' ? <MemberForm request={request} trainers={trainers} onAdded={member => {
       setMembers(current => [...current, member]); setPage(member.role === 'trainer' ? 'trainers' : 'trainees');
     }} /> : page === 'forms' ? <FormBuilder request={request} /> : <MembershipBuilder request={request} />}
     <MemberEditor request={request} member={editingMember} trainers={trainers} memberships={membershipPlans} onClose={()=>setEditingMember(null)}
@@ -402,7 +459,7 @@ function FormBuilder({ request }) {
   const [label, setLabel] = useState('');
   const [type, setType] = useState('text');
   const [required, setRequired] = useState(true);
-  const [options, setOptions] = useState('');
+  const [options, setOptions] = useState([]);
   const [forms, setForms] = useState([]);
   const action = useAction();
   const load = () => request('/forms').then(setForms);
@@ -410,9 +467,9 @@ function FormBuilder({ request }) {
   function addField() {
     if (!label.trim()) return;
     const field={id:editingField||'field_'+Date.now().toString(36),label:label.trim(),type,required,
-      options:['choice','multichoice'].includes(type)?options.split(',').map(value=>value.trim()).filter(Boolean):[],placeholder:''};
+      options:['choice','multichoice'].includes(type)?options:[],placeholder:''};
     setFields(items=>editingField?items.map(item=>item.id===editingField?field:item):[...items,field]);
-    setLabel(''); setOptions('');setEditingField(null);
+    setLabel(''); setOptions([]);setEditingField(null);
   }
   return <>
     <Card title={editingForm?'Edit form · new version':'Create a first-login form'}>
@@ -423,11 +480,11 @@ function FormBuilder({ request }) {
       <Field label="Question or detail label" value={label} onChangeText={setLabel} placeholder="e.g. Emergency contact" />
       <Text style={styles.label}>Answer type</Text>
       <View style={styles.row}>{[['text','Short answer'],['textarea','Long answer'],['number','Number'],['date','Date'],['choice','Choose one'],['multichoice','Choose many']].map(([value,title]) => <Button key={value} label={title} secondary={type !== value} onPress={() => setType(value)} />)}</View>
-      {['choice','multichoice'].includes(type) && <Field label="Choices, separated by commas" value={options} onChangeText={setOptions} placeholder="Beginner, Intermediate, Advanced" />}
+      {['choice','multichoice'].includes(type) && <TagEditor label="Answer choices" values={options} onChange={setOptions} placeholder="Add a choice"/>}
       <Button label={required ? 'Required · tap to make optional' : 'Optional · tap to make required'} secondary={!required} onPress={() => setRequired(value => !value)} />
       <Button label={editingField?'Update question':'Add question'} onPress={addField} />
       {fields.map((field, index) => <View key={field.id} style={styles.record}><Text style={styles.label}>{index + 1}. {field.label} · {field.type} · {field.required ? 'required' : 'optional'}</Text><View style={styles.row}>
-        <Button label="Edit" secondary onPress={()=>{setEditingField(field.id);setLabel(field.label);setType(field.type);setRequired(field.required);setOptions((field.options||[]).join(', '));}}/>
+        <Button label="Edit" secondary onPress={()=>{setEditingField(field.id);setLabel(field.label);setType(field.type);setRequired(field.required);setOptions(field.options||[]);}}/>
         <Button label="↑" secondary disabled={index===0} onPress={()=>setFields(items=>{const next=[...items];[next[index-1],next[index]]=[next[index],next[index-1]];return next;})}/>
         <Button label="↓" secondary disabled={index===fields.length-1} onPress={()=>setFields(items=>{const next=[...items];[next[index+1],next[index]]=[next[index],next[index+1]];return next;})}/>
         <Button label="Remove" secondary onPress={()=>setFields(items=>items.filter(item=>item.id!==field.id))}/></View></View>)}
@@ -440,8 +497,8 @@ function FormBuilder({ request }) {
     </Card>
     <Card title="Saved forms">{forms.length ? forms.map(form => <View key={form.id} style={styles.record}><Text style={styles.body}>{form.name} · {form.role} · v{form.version||1} · {form.fields.length} questions {form.archived?'· archived':''}</Text>{!form.archived&&<View style={styles.row}>
       <Button label="Edit" secondary onPress={()=>{setEditingForm(form.id);setName(form.name);setDescription(form.description||'');setRole(form.role);setFields(form.fields);}}/>
-      <Button label="Archive" secondary onPress={()=>Alert.alert('Archive this form?','Unsubmitted assignments will be released. Previous responses remain stored.',[{text:'Cancel',style:'cancel'},{text:'Archive',style:'destructive',onPress:()=>action.run(async()=>{await request(`/forms/${form.id}`,'DELETE');await load();},'Form archived.') }])}/>
-    </View>}</View>) : <Text style={styles.body}>No forms created yet.</Text>}</Card>
+      <Button label="Archive" secondary onPress={()=>Alert.alert('Archive this form?','Existing assignments and responses stay available, but this form will not be offered to new members.',[{text:'Cancel',style:'cancel'},{text:'Archive',style:'destructive',onPress:()=>action.run(async()=>{await request(`/forms/${form.id}`,'DELETE');await load();},'Form archived.') }])}/>
+    </View>}{form.archived&&<Button label="Restore for new assignments" secondary onPress={()=>action.run(async()=>{await request(`/forms/${form.id}/restore`,'POST');await load();},'Form restored.')}/>}</View>) : <Text style={styles.body}>No forms created yet.</Text>}</Card>
   </>;
 }
 
@@ -632,52 +689,154 @@ function History({ request, traineeId, canLog = false }) {
   );
 }
 
+function WorkoutTracker({request,traineeId,readOnly=false}) {
+  const [date,setDate]=useState(localDay());const [sessionId,setSessionId]=useState(null);
+  const [session,setSession]=useState({notes:'',exercises:[]});const [saved,setSaved]=useState([]);const action=useAction();
+  function emptySet(number=1){return {set_number:number,weight_kg:null,repetitions:null,duration_seconds:null,completed:false,notes:''};}
+  function blankExercise(name='',type='weighted'){return {name,exercise_type:type,notes:'',sets:[emptySet()]};}
+  function fromSaved(value){return {notes:value.notes||'',exercises:value.exercises.map(ex=>({...ex,sets:ex.sets.map(set=>({...set}))}))};}
+  async function loadDay(day=date){
+    const params=new URLSearchParams({trainee_id:String(traineeId)});
+    const [history,assigned,legacy]=await Promise.all([
+      request(`/workout-sessions?${params}`),request(`/trainees/${traineeId}/assigned-plans`),request(`/trainees/${traineeId}/plans/${day}`).catch(()=>null),
+    ]);
+    setSaved(history);
+    const existing=history.find(item=>item.workout_date===day);
+    if(existing){setSessionId(existing.id);setSession(fromSaved(existing));return;}
+    setSessionId(null);
+    const selected=new Date(`${day}T12:00:00`);const weekday=selected.toLocaleDateString('en-US',{weekday:'long'});const dayOfWeek=selected.getDay();
+    const planned=[];
+    for(const plan of assigned){
+      const schedule=plan.schedule||{};const numbered=Object.keys(schedule).filter(key=>/^Day\s+\d+$/i.test(key)).sort((a,b)=>Number(a.match(/\d+/)[0])-Number(b.match(/\d+/)[0]));
+      const cycleIndex=numbered.length?((dayOfWeek+6)%7)%numbered.length:0;
+      const definition=schedule[weekday]||schedule[day]||(numbered.length?schedule[numbered[cycleIndex]]:null)||schedule[String(dayOfWeek)];
+      const entries=Array.isArray(definition?.workout)?definition.workout:definition?.workout?[definition.workout]:[];
+      for(const entry of entries){const name=typeof entry==='string'?entry:entry.exercise||entry.name||'';if(name)planned.push({name,type:entry.kind||'weighted',count:Number(entry.sets)||3,reps:Number(entry.reps)||10,weight:entry.weight??null,duration:entry.duration??null});}
+    }
+    if(legacy?.workout?.trim())planned.push(...legacy.workout.split(/\n|,/).map(name=>name.trim()).filter(Boolean).map(name=>({name,type:'weighted',count:3,reps:10,weight:null})));
+    const baseline=history.filter(item=>item.workout_date<day).flatMap(item=>item.exercises.map(ex=>({...ex,sets:ex.sets.filter(entry=>entry.completed),workout_date:item.workout_date}))).filter(ex=>ex.sets.length).sort((a,b)=>b.workout_date.localeCompare(a.workout_date));
+    const exercises=planned.map(item=>{
+      const previous=baseline.find(ex=>ex.name.toLowerCase()===item.name.toLowerCase());
+      return {name:item.name,exercise_type:item.type,notes:'',sets:Array.from({length:Math.max(1,Math.min(50,item.count))},(_,index)=>{
+        const prior=previous?.sets[index]||previous?.sets.at(-1);return {set_number:index+1,weight_kg:prior?.weight_kg??item.weight??null,repetitions:prior?.repetitions??item.reps??null,duration_seconds:prior?.duration_seconds??(item.duration?Number(item.duration)*60:null),completed:false,notes:''};
+      })};
+    });
+    setSession({notes:'',exercises});
+  }
+  useEffect(()=>{action.run(()=>loadDay(date));},[request,traineeId]);
+  function changeExercise(index,change){setSession(current=>({...current,exercises:current.exercises.map((item,at)=>at===index?{...item,...change}:item)}));}
+  function changeSet(exerciseIndex,setIndex,change){setSession(current=>({...current,exercises:current.exercises.map((exercise,at)=>at!==exerciseIndex?exercise:{...exercise,sets:exercise.sets.map((item,index)=>index===setIndex?{...item,...change}:item)})}));}
+  function save(status){return action.run(async()=>{
+    const body={workout_date:date,status,notes:session.notes,exercises:session.exercises.filter(ex=>ex.name.trim()).map(ex=>({...ex,name:ex.name.trim(),sets:ex.sets.map((item,index)=>({...item,set_number:index+1,weight_kg:item.weight_kg===''?null:item.weight_kg==null?null:Number(item.weight_kg),repetitions:item.repetitions===''?null:item.repetitions==null?null:Number(item.repetitions),duration_seconds:item.duration_seconds===''?null:item.duration_seconds==null?null:Number(item.duration_seconds)}))}))};
+    const savedSession=await request(sessionId?`/workout-sessions/${sessionId}`:'/workout-sessions',sessionId?'PUT':'POST',body);
+    setSessionId(savedSession.id);setSession(fromSaved(savedSession));await loadDay(date);
+  },status==='completed'?'Workout completed and saved.':'Workout draft saved.');}
+  const volume=session.exercises.reduce((total,ex)=>total+ex.sets.filter(item=>item.completed).reduce((sum,item)=>sum+(Number(item.weight_kg)||0)*(Number(item.repetitions)||0),0),0);
+  const heading=readOnly?'Trainee workout performance':'Workout log';
+  return <><Text style={styles.heading}>{heading}</Text>
+    {!readOnly&&<Card title="Session"><View style={styles.row}><Field label="Workout date" value={date} onChangeText={value=>{setDate(value);setSessionId(null);}} placeholder="YYYY-MM-DD"/><Button label="Load day" secondary disabled={action.busy} onPress={()=>action.run(()=>loadDay(date))}/></View>
+      <Field label="Session notes" value={session.notes} onChangeText={notes=>setSession(current=>({...current,notes}))} />
+      {session.exercises.map((exercise,index)=><View key={index} style={styles.exerciseCard}><View style={styles.row}><Field label="Exercise" value={exercise.name} onChangeText={name=>changeExercise(index,{name})}/><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${exercise.name||'exercise'}`} style={styles.iconButton} onPress={()=>setSession(current=>({...current,exercises:current.exercises.filter((_,at)=>at!==index)}))}><Text style={styles.iconText}>×</Text></Pressable></View>
+        <View style={styles.row}>{[['weighted','Weights'],['bodyweight','Bodyweight'],['duration','Timed']].map(([kind,label])=><Button key={kind} label={label} secondary={exercise.exercise_type!==kind} onPress={()=>changeExercise(index,{exercise_type:kind,sets:exercise.sets.map(item=>({...item,weight_kg:kind==='bodyweight'?null:item.weight_kg,duration_seconds:kind==='duration'?item.duration_seconds:null}))})}/>)}</View>
+        <Text style={styles.label}>Sets · volume {exercise.exercise_type==='duration'?'—':exercise.sets.filter(item=>item.completed).reduce((sum,item)=>sum+(Number(item.weight_kg)||0)*(Number(item.repetitions)||0),0).toFixed(1)+' kg'}</Text>
+        {exercise.sets.map((item,setIndex)=><View key={setIndex} style={styles.setRow}><Text style={styles.setNumber}>{setIndex+1}</Text>
+          {exercise.exercise_type==='weighted'&&<View style={styles.stepper}><Pressable accessibilityRole="button" accessibilityLabel="Decrease weight" onPress={()=>changeSet(index,setIndex,{weight_kg:Math.max(0,(Number(item.weight_kg)||0)-2.5)})} style={styles.stepButton}><Text style={styles.stepText}>−</Text></Pressable><TextInput accessibilityLabel={`Set ${setIndex+1} weight in kilograms`} value={item.weight_kg==null?'':String(item.weight_kg)} onChangeText={weight_kg=>changeSet(index,setIndex,{weight_kg})} keyboardType="decimal-pad" placeholder="kg" placeholderTextColor={palette.muted} style={styles.stepInput}/><Pressable accessibilityRole="button" accessibilityLabel="Increase weight" onPress={()=>changeSet(index,setIndex,{weight_kg:(Number(item.weight_kg)||0)+2.5})} style={styles.stepButton}><Text style={styles.stepText}>+</Text></Pressable></View>}
+          {exercise.exercise_type!=='duration'&&<View style={styles.stepper}><Pressable accessibilityRole="button" accessibilityLabel="Decrease repetitions" onPress={()=>changeSet(index,setIndex,{repetitions:Math.max(0,(Number(item.repetitions)||0)-1)})} style={styles.stepButton}><Text style={styles.stepText}>−</Text></Pressable><TextInput accessibilityLabel={`Set ${setIndex+1} repetitions`} value={item.repetitions==null?'':String(item.repetitions)} onChangeText={repetitions=>changeSet(index,setIndex,{repetitions})} keyboardType="number-pad" placeholder="reps" placeholderTextColor={palette.muted} style={styles.stepInput}/><Pressable accessibilityRole="button" accessibilityLabel="Increase repetitions" onPress={()=>changeSet(index,setIndex,{repetitions:(Number(item.repetitions)||0)+1})} style={styles.stepButton}><Text style={styles.stepText}>+</Text></Pressable></View>}
+          {exercise.exercise_type==='duration'&&<TextInput accessibilityLabel={`Set ${setIndex+1} duration in seconds`} value={item.duration_seconds==null?'':String(item.duration_seconds)} onChangeText={duration_seconds=>changeSet(index,setIndex,{duration_seconds})} keyboardType="number-pad" placeholder="seconds" placeholderTextColor={palette.muted} style={[styles.input,{flex:1}]}/>}
+          <Pressable accessibilityRole="checkbox" accessibilityState={{checked:item.completed}} accessibilityLabel={`Mark set ${setIndex+1} complete`} onPress={()=>changeSet(index,setIndex,{completed:!item.completed})} style={[styles.completeToggle,item.completed&&styles.completeToggleActive]}><Text style={[styles.completeText,item.completed&&styles.completeTextActive]}>{item.completed?'✓':'○'}</Text></Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Remove set ${setIndex+1}`} onPress={()=>changeExercise(index,{sets:exercise.sets.filter((_,at)=>at!==setIndex)})} style={styles.removeSet}><Text style={styles.tagRemove}>×</Text></Pressable>
+        </View>)}
+        <View style={styles.row}><Button label="Add set" secondary onPress={()=>changeExercise(index,{sets:[...exercise.sets,emptySet(exercise.sets.length+1)]})}/>{exercise.sets.length>0&&<Button label="Duplicate last set" secondary onPress={()=>changeExercise(index,{sets:[...exercise.sets,{...exercise.sets.at(-1),set_number:exercise.sets.length+1,completed:false}]})}/>}</View>
+        <Field label="Exercise notes" value={exercise.notes||''} onChangeText={notes=>changeExercise(index,{notes})}/>
+      </View>)}
+      <View style={styles.row}><Button label="Add exercise" secondary onPress={()=>setSession(current=>({...current,exercises:[...current.exercises,blankExercise()]}))}/><Button label="Add bodyweight" secondary onPress={()=>setSession(current=>({...current,exercises:[...current.exercises,blankExercise('', 'bodyweight')]}))}/><Button label="Add timed" secondary onPress={()=>setSession(current=>({...current,exercises:[...current.exercises,blankExercise('', 'duration')]}))}/></View>
+      <Text style={styles.label}>Completed session volume · {volume.toFixed(1)} kg</Text><Notice {...action}/><View style={styles.row}><Button label="Save draft" secondary disabled={action.busy} onPress={()=>save('draft')}/><Button label="Finish workout" disabled={action.busy} onPress={()=>save('completed')}/></View>
+    </Card>}
+    <Card title={readOnly?'Recent workout history':'Saved workout sessions'}><Notice {...action}/>{!saved.length&&!action.busy&&<Text style={styles.body}>No workout sessions recorded yet.</Text>}
+      {saved.map(item=><View key={item.id} style={styles.record}><Text style={styles.label}>{item.workout_date} · {item.status}</Text><Text style={styles.body}>{item.exercises.map(ex=>ex.name).join(' · ')||'No exercises'} · {item.exercises.reduce((sum,ex)=>sum+ex.sets.filter(set=>set.completed).reduce((s,set)=>s+(Number(set.weight_kg)||0)*(Number(set.repetitions)||0),0),0).toFixed(1)} kg volume</Text>{!!item.notes&&<Text style={styles.body}>{item.notes}</Text>}
+        {!readOnly&&<View style={styles.row}><Button label="Edit" secondary onPress={()=>{setDate(item.workout_date);setSessionId(item.id);setSession(fromSaved(item));}}/><Button label="Delete" secondary onPress={()=>Alert.alert('Delete workout session?','This session will be removed from progress totals.',[{text:'Cancel',style:'cancel'},{text:'Delete',style:'destructive',onPress:()=>action.run(async()=>{await request(`/workout-sessions/${item.id}`,'DELETE');await loadDay(date);},'Workout session deleted.')}])}/></View>}
+      </View>)}</Card>
+  </>;
+}
+
+function WorkoutAnalytics({request,traineeId,readOnly=false}) {
+  const [data,setData]=useState({exercises:[],session_count:0});const [exercise,setExercise]=useState('');const [from,setFrom]=useState('');const [to,setTo]=useState('');const action=useAction();
+  async function load(){const params=new URLSearchParams({trainee_id:String(traineeId)});if(from.trim())params.set('date_from',from.trim());if(to.trim())params.set('date_to',to.trim());if(exercise)params.set('exercise',exercise);setData(await request(`/workout-progress?${params}`));}
+  useEffect(()=>{action.run(load);},[request,traineeId]);
+  const selected=data.exercises.find(item=>item.exercise===exercise)||data.exercises[0];
+  const maxWeight=Math.max(1,...(selected?.history||[]).map(item=>item.max_weight_kg));const maxVolume=Math.max(1,...(selected?.history||[]).map(item=>item.volume));
+  const last30=(selected?.history||[]).filter(item=>item.date>=localDayBefore(30)).length;
+  return <><Card title={readOnly?'Workout progress':'Workout Progress'}><Text style={styles.body}>{data.session_count} session{data.session_count===1?'':'s'} in this date range · {last30} exercise sessions in the last 30 days</Text>
+    {data.exercises.length>0&&<><Text style={styles.label}>Exercise</Text><View style={styles.row}>{data.exercises.map(item=><Button key={item.exercise} label={item.exercise} secondary={exercise!==item.exercise} onPress={()=>setExercise(exercise===item.exercise?'':item.exercise)}/>)}</View></>}
+    <View style={styles.row}><Field label="From date (optional)" value={from} onChangeText={setFrom} placeholder="YYYY-MM-DD"/><Field label="To date (optional)" value={to} onChangeText={setTo} placeholder="YYYY-MM-DD"/></View>
+    <Notice {...action}/><Button label="Update progress" secondary disabled={action.busy} onPress={()=>action.run(load)}/>
+    {!selected&&!action.busy&&<Text style={styles.body}>No completed sets yet. Log a workout to see exercise progress.</Text>}
+    {selected&&<><Text style={styles.cardTitle}>{selected.exercise}</Text><View style={styles.row}><Text style={styles.metric}>PR {selected.max_weight_kg} kg</Text><Text style={styles.metric}>{selected.total_repetitions} reps</Text><Text style={styles.metric}>{selected.completed_sets} sets</Text><Text style={styles.metric}>{selected.total_volume} kg volume</Text><Text style={styles.metric}>Change {selected.weight_change_kg>=0?'+':''}{selected.weight_change_kg} kg</Text><Text style={styles.metric}>{selected.session_count} workouts</Text></View>
+      <Text style={styles.label}>Max weight over time</Text>{selected.history.map(item=><View key={'w'+item.date} style={styles.chartRow}><Text style={styles.chartDate}>{item.date.slice(5)}</Text><View style={[styles.chartBar,{width:`${Math.max(4,item.max_weight_kg/maxWeight*72)}%`}]}/><Text style={styles.chartValue}>{item.max_weight_kg} kg</Text></View>)}
+      <Text style={styles.label}>Workout volume over time</Text>{selected.history.map(item=><View key={'v'+item.date} style={styles.chartRow}><Text style={styles.chartDate}>{item.date.slice(5)}</Text><View style={[styles.chartBar,styles.chartBarSecondary,{width:`${Math.max(4,item.volume/maxVolume*72)}%`}]}/><Text style={styles.chartValue}>{item.volume}</Text></View>)}
+      <Text style={styles.label}>Repetition progress</Text>{selected.history.map(item=><Text key={'r'+item.date} style={styles.body}>{item.date} · {item.total_repetitions} reps · {item.completed_sets} sets{item.duration_seconds?` · ${item.duration_seconds}s`:''}</Text>)}
+      {!!data.weekly_activity?.length&&<><Text style={styles.label}>Weekly workout activity</Text>{data.weekly_activity.map(item=><View key={item.period} style={styles.chartRow}><Text style={styles.chartDate}>{item.period.slice(-3)}</Text><View style={[styles.chartBar,styles.chartBarSecondary,{width:`${Math.max(5,item.sessions/Math.max(...data.weekly_activity.map(row=>row.sessions))*70)}%`}]}/><Text style={styles.chartValue}>{item.sessions}</Text></View>)}</>}
+      {!!data.monthly_activity?.length&&<><Text style={styles.label}>Monthly workout activity</Text>{data.monthly_activity.map(item=><View key={item.period} style={styles.chartRow}><Text style={styles.chartDate}>{item.period.slice(5)}</Text><View style={[styles.chartBar,{width:`${Math.max(5,item.sessions/Math.max(...data.monthly_activity.map(row=>row.sessions))*70)}%`}]}/><Text style={styles.chartValue}>{item.sessions}</Text></View>)}</>}</>}
+  </Card></>;
+}
+
+function localDayBefore(days){const value=new Date();value.setDate(value.getDate()-days);return [value.getFullYear(),String(value.getMonth()+1).padStart(2,'0'),String(value.getDate()).padStart(2,'0')].join('-');}
+
 function Discovery({ request, type }) {
   const [location,setLocation]=useState(null);const [radius,setRadius]=useState('5000');const [custom,setCustom]=useState(false);
-  const [minPrice,setMinPrice]=useState('');const [maxPrice,setMaxPrice]=useState('');const [facilities,setFacilities]=useState('');
+  const [minPrice,setMinPrice]=useState('');const [maxPrice,setMaxPrice]=useState('');const [facilities,setFacilities]=useState([]);
   const [items,setItems]=useState([]);const [selected,setSelected]=useState(null);const [selectedPlan,setSelectedPlan]=useState(null);
-  const [view,setView]=useState('list');const [sort,setSort]=useState('distance');const action=useAction();
-  async function load(){
+  const [view,setView]=useState('list');const [sort,setSort]=useState('distance');const [screen,setScreen]=useState('config');const action=useAction();
+  async function search(){
     if(!location||!Number.isFinite(location.latitude)||!Number.isFinite(location.longitude))throw new Error('Choose a location before searching.');
-    const params=new URLSearchParams({latitude:String(location.latitude),longitude:String(location.longitude),radius_m:String(Number(radius))});
-    const path=type==='job'?`/jobs/discover?${params}`:`/gyms/discover?${params}${minPrice?`&min_price=${encodeURIComponent(minPrice)}`:''}${maxPrice?`&max_price=${encodeURIComponent(maxPrice)}`:''}${facilities.split(',').map(v=>v.trim()).filter(Boolean).map(v=>'&facilities='+encodeURIComponent(v)).join('')}`;
-    const result=await request(path);setItems(result);setSelected(null);
+    const meters=Number(radius);if(!Number.isFinite(meters)||meters<=0||meters>100000)throw new Error('Enter a radius between 1 and 100,000 meters.');
+    const params=new URLSearchParams({latitude:String(location.latitude),longitude:String(location.longitude),radius_m:String(meters)});
+    if(type==='membership'){
+      if(minPrice.trim())params.set('min_price',minPrice.trim());if(maxPrice.trim())params.set('max_price',maxPrice.trim());
+      facilities.filter(item=>item.trim()).forEach(item=>params.append('facilities',item.trim()));
+    }
+    const result=await request(`${type==='job'?'/jobs/discover':'/gyms/discover'}?${params.toString()}`);
+    setItems(result);setSelected(null);setScreen('results');
   }
   const sorted=[...items].sort((a,b)=>sort==='name'?String(a.gym_name||a.name||a.title).localeCompare(String(b.gym_name||b.name||b.title)):sort==='price'?(a.starting_price??Infinity)-(b.starting_price??Infinity):a.distance_m-b.distance_m);
-  const detail=selected;
-  return <>
-    <Text style={styles.heading}>{type==='job'?'Find Jobs':'Find Gyms'}</Text>
-    <Card title="Search nearby"><LocationPicker value={location} onChange={setLocation} request={request} label="Search by address, area, or city"/>
+  const title=type==='job'?'Trainer jobs':'Gyms near you';
+  if(screen==='config')return <>
+    <Card title="Choose an area"><LocationPicker value={location} onChange={setLocation} request={request} label="Address, area, or city"/>
       <Text style={styles.label}>Search radius</Text><View style={styles.row}>{[[100,'100 m'],[500,'500 m'],[1000,'1 km'],[2000,'2 km'],[5000,'5 km'],[10000,'10 km']].map(([value,label])=><Button key={value} label={label} secondary={Number(radius)!==value||custom} onPress={()=>{setRadius(String(value));setCustom(false);}}/>)}
         <Button label="Custom" secondary={!custom} onPress={()=>setCustom(true)}/></View>
       {custom&&<Field label="Custom radius (meters)" value={radius} onChangeText={setRadius} keyboardType="number-pad"/>}
-      {type==='membership'&&<><View style={styles.row}><Field label="Minimum plan price" value={minPrice} onChangeText={setMinPrice} keyboardType="decimal-pad"/><Field label="Maximum plan price" value={maxPrice} onChangeText={setMaxPrice} keyboardType="decimal-pad"/></View><Field label="Required facilities, comma separated" value={facilities} onChangeText={setFacilities}/></>}
-      <Button label="Search this area" disabled={action.busy||!location} onPress={()=>action.run(load)}/>
+      {type==='membership'&&<><Text style={styles.label}>Optional filters</Text><View style={styles.row}><Field label="Minimum plan price" value={minPrice} onChangeText={setMinPrice} keyboardType="decimal-pad"/><Field label="Maximum plan price" value={maxPrice} onChangeText={setMaxPrice} keyboardType="decimal-pad"/></View><TagEditor label="Required facilities" values={facilities} onChange={setFacilities} placeholder="Add a facility"/></>}
+      <Notice {...action}/><Button label="Search nearby" disabled={action.busy||!location} onPress={()=>action.run(search)}/>
+    </Card>
+  </>;
+  if(screen==='detail'&&selected)return <>
+    <View style={styles.screenNav}><Pressable accessibilityRole="button" accessibilityLabel="Back to results" onPress={()=>setScreen('results')} style={styles.iconButton}><Text style={styles.iconText}>‹</Text></Pressable><Text style={styles.topTitle}>Details</Text><View style={styles.navSpacer}/></View>
+    <Card title={selected.title||selected.gym_name||selected.name}>
+      {selected.images?.[0]&&<Image source={{uri:selected.images[0]}} style={styles.gymImage} accessibilityLabel="Gym photo"/>}
+      <Text style={styles.label}>{selected.address||selected.city||selected.gym_name} · {selected.distance_m>=1000?(selected.distance_m/1000).toFixed(1)+' km':selected.distance_m+' m'}</Text>
+      {type==='membership'?<>
+        {!!selected.contact&&<Text style={styles.body}>Contact · {selected.contact}</Text>}
+        {!!selected.facilities?.length&&<Text style={styles.body}>Facilities · {selected.facilities.join(', ')}</Text>}
+        {selected.membership_plans?.map(plan=><View key={plan.id} style={styles.record}><Text style={styles.label}>{plan.name} · {plan.price} · {plan.duration_days} days</Text><Text style={styles.body}>{plan.description}{plan.benefits?' · '+plan.benefits:''}</Text>
+          <Button label={selectedPlan===plan.id?'Selected · request this plan':'Select plan'} secondary={selectedPlan!==plan.id} onPress={()=>setSelectedPlan(plan.id)}/></View>)}
+        <Button label="Request membership" disabled={action.busy} onPress={()=>action.run(async()=>{await request(`/gyms/${selected.id}/requests`,'POST',{membership_id:selectedPlan});setScreen('results');setSelected(null);setSelectedPlan(null);},'Membership request sent.')}/>
+      </>:<><Text style={styles.body}>{Object.entries(selected.details||{}).map(([key,value])=>`${key.replace(/_/g,' ')}: ${Array.isArray(value)?value.join(', '):String(value)}`).join('\n')}</Text>
+        <Button label="Apply for position" disabled={action.busy} onPress={()=>action.run(()=>request(`/ads/${selected.id}/apply`,'POST'),'Application submitted.')}/></>}
       <Notice {...action}/>
     </Card>
-    {detail&&<Card title={detail.title||detail.gym_name||detail.name}>
-      {detail.images?.[0]&&<Image source={{uri:detail.images[0]}} style={styles.gymImage} accessibilityLabel="Gym photo"/>}
-      <Text style={styles.label}>{detail.address||detail.city||detail.gym_name} · {detail.distance_m>=1000?(detail.distance_m/1000).toFixed(1)+' km':detail.distance_m+' m'}</Text>
-      {type==='membership'?<>
-        {!!detail.contact&&<Text style={styles.body}>Contact · {detail.contact}</Text>}
-        {!!detail.facilities?.length&&<Text style={styles.body}>Facilities · {detail.facilities.join(', ')}</Text>}
-        {detail.membership_plans?.map(plan=><View key={plan.id} style={styles.record}><Text style={styles.label}>{plan.name} · {plan.price} · {plan.duration_days} days</Text><Text style={styles.body}>{plan.description}{plan.benefits?' · '+plan.benefits:''}</Text>
-          <Button label={selectedPlan===plan.id?'Selected · request this plan':'Select plan'} secondary={selectedPlan!==plan.id} onPress={()=>setSelectedPlan(plan.id)}/></View>)}
-        <Button label="Request membership" disabled={action.busy} onPress={()=>action.run(async()=>{await request(`/gyms/${detail.id}/requests`,'POST',{membership_id:selectedPlan});setSelected(null);setSelectedPlan(null);},'Membership request sent.')} />
-      </>:<><Text style={styles.body}>{Object.entries(detail.details||{}).map(([key,value])=>`${key}: ${Array.isArray(value)?value.join(', '):String(value)}`).join('\n')}</Text>
-        <Button label="Apply for position" disabled={action.busy} onPress={()=>action.run(()=>request(`/ads/${detail.id}/apply`,'POST'),'Application submitted.')}/></>}
-      <Button label="Close details" secondary onPress={()=>setSelected(null)}/>
-    </Card>}
-    <View style={styles.row}><Button label={view==='list'?'List view · selected':'List view'} secondary={view!=='list'} onPress={()=>setView('list')}/><Button label={view==='map'?'Map view · selected':'Map view'} secondary={view!=='map'} onPress={()=>setView('map')}/>
-      <Button label={sort==='distance'?'Nearest first':'Sort by distance'} secondary={sort!=='distance'} onPress={()=>setSort('distance')}/>{type==='membership'&&<Button label="Sort by price" secondary={sort!=='price'} onPress={()=>setSort('price')}/>}</View>
+  </>;
+  return <>
+    <View style={styles.screenNav}><Pressable accessibilityRole="button" accessibilityLabel="Back to search settings" onPress={()=>{setScreen('config');setSelected(null);}} style={styles.iconButton}><Text style={styles.iconText}>‹</Text></Pressable><Text accessibilityRole="header" numberOfLines={1} style={styles.topTitle}>{title}</Text><View style={styles.navSpacer}/></View>
+    <View style={styles.resultSummary}><Text numberOfLines={1} style={styles.label}>{location?.address||location?.city||'Selected location'} · {Number(radius)>=1000?`${Number(radius)/1000} km`:`${radius} m`}</Text><Text style={styles.body}>{items.length} result{items.length===1?'':'s'}</Text></View>
+    <Notice {...action}/>
+    <View style={styles.row}><Button label={view==='list'?'List':'Map'} secondary={view!=='list'} onPress={()=>setView('list')}/><Button label={view==='map'?'Map':'List'} secondary={view!=='map'} onPress={()=>setView('map')}/><Button label={sort==='distance'?'Nearest':'Sort by distance'} secondary={sort!=='distance'} onPress={()=>setSort('distance')}/>{type==='membership'&&<Button label={sort==='price'?'Lowest price':'Sort by price'} secondary={sort!=='price'} onPress={()=>setSort('price')}/>}</View>
     {view==='map'&&location&&<MapView style={styles.map} initialRegion={{latitude:location.latitude,longitude:location.longitude,latitudeDelta:0.1,longitudeDelta:0.1}} region={{latitude:location.latitude,longitude:location.longitude,latitudeDelta:0.1,longitudeDelta:0.1}}>
-      {sorted.filter(item=>item.location_lat!=null).map(item=><Marker key={item.id} coordinate={{latitude:item.location_lat,longitude:item.location_lon}} onPress={()=>setSelected(item)}><Callout><Text>{item.gym_name||item.name||item.title}</Text></Callout></Marker>)}
+      {sorted.filter(item=>item.location_lat!=null).map(item=><Marker key={item.id} coordinate={{latitude:item.location_lat,longitude:item.location_lon}} onPress={()=>{setSelected(item);setSelectedPlan(null);setScreen('detail');}}><Callout><Text>{item.gym_name||item.name||item.title}</Text></Callout></Marker>)}
     </MapView>}
-    {view==='list'&&<>{!sorted.length&&!action.busy&&<Text style={styles.body}>{location?'No listings found in this radius. Try a larger radius or another location.':'Select a location and search to see nearby listings.'}</Text>}
-      {sorted.map(item=><Pressable key={item.id} accessibilityRole="button" onPress={()=>{setSelected(item);setSelectedPlan(null);}} style={styles.compactCard}>
+    {view==='list'&&<>{!sorted.length&&<Text style={styles.body}>No {type==='job'?'open jobs':'gyms'} found in this radius. Return to search settings to widen the radius or change filters.</Text>}
+      {sorted.map(item=><Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`View details for ${item.gym_name||item.name||item.title}`} onPress={()=>{setSelected(item);setSelectedPlan(null);setScreen('detail');}} style={styles.compactCard}>
         {type==='membership'&&item.images?.[0]&&<Image source={{uri:item.images[0]}} style={styles.listImage} accessibilityLabel="Gym photo"/>}
-        <View style={styles.resultCopy}><Text style={styles.label}>{item.gym_name||item.name||item.title}</Text><Text style={styles.body}>{item.address||item.city||''} · {item.distance_m>=1000?(item.distance_m/1000).toFixed(1)+' km':item.distance_m+' m'}</Text>
-          {type==='membership'&&<Text style={styles.body}>{item.starting_price!=null?'Plans from '+item.starting_price:'No active plans'} · {(item.facilities||[]).join(', ')}</Text>}</View>
+        <View style={styles.resultCopy}><Text numberOfLines={1} style={styles.label}>{item.gym_name||item.name||item.title}</Text><Text numberOfLines={2} style={styles.body}>{item.address||item.city||''}</Text><Text style={styles.body}>{item.distance_m>=1000?(item.distance_m/1000).toFixed(1)+' km':item.distance_m+' m'}{type==='membership'&&item.starting_price!=null?' · from '+item.starting_price:''}</Text></View><Text style={styles.label}>›</Text>
       </Pressable>)}</>}
   </>;
 }
@@ -695,19 +854,18 @@ function Applications({ request, role }) {
 function TemplateManager({ request }) {
   const [items, setItems] = useState([]); const [name, setName] = useState(''); const [category, setCategory] = useState('General Fitness');
   const [duration,setDuration]=useState('7'); const [difficulty,setDifficulty]=useState('Beginner'); const [description,setDescription]=useState('');
-  const [tags,setTags]=useState(''); const [instructions,setInstructions]=useState(''); const [schedule,setSchedule]=useState('{}'); const [search,setSearch]=useState(''); const [editing,setEditing]=useState(null);const [categories,setCategories]=useState([]);const [categoryName,setCategoryName]=useState('');const [renameFrom,setRenameFrom]=useState(null);const [filterCategory,setFilterCategory]=useState('');const [filterDifficulty,setFilterDifficulty]=useState('');const [filterTag,setFilterTag]=useState('');const [preview,setPreview]=useState(null);const [openActions,setOpenActions]=useState(null); const action = useAction();
+  const [tags,setTags]=useState([]); const [instructions,setInstructions]=useState(''); const [schedule,setSchedule]=useState(()=>normalizeSchedule({})); const [search,setSearch]=useState(''); const [editing,setEditing]=useState(null);const [categories,setCategories]=useState([]);const [categoryName,setCategoryName]=useState('');const [renameFrom,setRenameFrom]=useState(null);const [filterCategory,setFilterCategory]=useState('');const [filterDifficulty,setFilterDifficulty]=useState('');const [filterTag,setFilterTag]=useState('');const [preview,setPreview]=useState(null);const [openActions,setOpenActions]=useState(null); const action = useAction();
   const load = () => Promise.all([request('/templates'),request('/template-categories')]).then(([saved,cats])=>{setItems(saved);setCategories(cats);});
   useEffect(() => { action.run(load); }, [request]);
   return <><Text style={styles.heading}>Training Plan Templates</Text>
     <Card title={editing?'Edit template':'Create a template'}><Field label="Plan name" value={name} onChangeText={setName} /><Field label="Category" value={category} onChangeText={setCategory} />
       <View style={styles.row}>{categories.map(item=><Button key={item} label={item} secondary={category!==item} onPress={()=>setCategory(item)}/>)}</View>
       <Field label="Description" value={description} onChangeText={setDescription} multiline /><Text style={styles.label}>Difficulty</Text><View style={styles.row}>{['Beginner','Intermediate','Advanced'].map(level=><Button key={level} label={level} secondary={difficulty!==level} onPress={()=>setDifficulty(level)}/>)}</View>
-      <Field label="Tags, separated by commas" value={tags} onChangeText={setTags} /><Field label="Duration in days" value={duration} onChangeText={setDuration} keyboardType="number-pad" />
-      <Field label="Day-wise schedule (JSON)" value={schedule} onChangeText={setSchedule} multiline placeholder='{"Day 1":{"workout":[],"diet":[]}}' />
+      <TagEditor label="Tags" values={tags} onChange={setTags} placeholder="Add a tag"/><Field label="Duration in days" value={duration} onChangeText={setDuration} keyboardType="number-pad" />
+      <ScheduleEditor value={schedule} onChange={setSchedule}/>
       <Field label="Additional instructions" value={instructions} onChangeText={setInstructions} multiline />
       <Button label={editing ? 'Save template changes' : 'Create template'} disabled={action.busy || !name.trim()} onPress={() => action.run(async () => {
-        let scheduleObject;try{scheduleObject=JSON.parse(schedule||'{}');}catch{throw new Error('Enter a valid JSON schedule.');}
-        const data={name,category,description,difficulty,tags:tags.split(',').map(v=>v.trim()).filter(Boolean),duration_days:Number(duration),schedule:scheduleObject,instructions};
+        const data={name,category,description,difficulty,tags,duration_days:Number(duration),schedule:serializeSchedule(schedule),instructions};
         await request(editing ? `/templates/${editing}` : '/templates',editing ? 'PUT' : 'POST',data); setName('');setEditing(null); await load();
       },editing?'Template updated.':'Template created.')} /></Card>
     <Card title="Manage categories"><Field label={renameFrom?'Rename category':'New category'} value={categoryName} onChangeText={setCategoryName}/><Button label={renameFrom?'Save category name':'Add category'} disabled={action.busy||!categoryName.trim()} onPress={()=>action.run(async()=>{if(renameFrom)await request(`/template-categories/${encodeURIComponent(renameFrom)}`,'PUT',{name:categoryName.trim()});else await request('/template-categories','POST',{name:categoryName.trim()});setCategory(name=>renameFrom===name?categoryName.trim():name);setRenameFrom(null);setCategoryName('');await load();},renameFrom?'Category renamed.':'Category added.')}/>
@@ -719,13 +877,21 @@ function TemplateManager({ request }) {
     <Notice {...action} />
     {items.filter(item=>`${item.name} ${item.category} ${(item.tags||[]).join(' ')}`.toLowerCase().includes(search.toLowerCase())&&(!filterCategory||item.category===filterCategory)&&(!filterDifficulty||item.difficulty===filterDifficulty)&&(!filterTag||item.tags?.some(tag=>tag.toLowerCase().includes(filterTag.toLowerCase())))).map(item => <Card key={item.id} title={item.name}><Text style={styles.body}>{item.category} · {item.difficulty} · {item.duration_days} days</Text>
       <Text style={styles.body}>{item.description}</Text><Text style={styles.body}>Tags · {(item.tags||[]).join(', ')||'None'}</Text>
-      <Button label={preview===item.id?'Hide preview':'Preview'} secondary onPress={()=>setPreview(preview===item.id?null:item.id)}/>{preview===item.id&&<Text style={styles.body}>{JSON.stringify(item.schedule,null,2)}{item.instructions?'\n'+item.instructions:''}</Text>}
+      <Button label={preview===item.id?'Hide preview':'Preview'} secondary onPress={()=>setPreview(preview===item.id?null:item.id)}/>{preview===item.id&&<><ScheduleSummary schedule={item.schedule}/>{item.instructions&&<Text style={styles.body}>{item.instructions}</Text>}</>}
       <Button label={openActions===item.id?'Close actions':'⋯ Template actions'} secondary onPress={()=>setOpenActions(openActions===item.id?null:item.id)}/>
-      {openActions===item.id&&<View style={styles.row}><Button label="Edit" secondary onPress={() => {setEditing(item.id);setName(item.name);setCategory(item.category);setDescription(item.description);setDifficulty(item.difficulty);setTags((item.tags||[]).join(', '));setDuration(String(item.duration_days));setSchedule(JSON.stringify(item.schedule,null,2));setInstructions(item.instructions||'');}} />
+      {openActions===item.id&&<View style={styles.row}><Button label="Edit" secondary onPress={() => {setEditing(item.id);setName(item.name);setCategory(item.category);setDescription(item.description);setDifficulty(item.difficulty);setTags(item.tags||[]);setDuration(String(item.duration_days));setSchedule(normalizeSchedule(item.schedule));setInstructions(item.instructions||'');}} />
       <Button label="Duplicate" secondary onPress={() => action.run(async () => { await request('/templates','POST',{...item,id:undefined,name:item.name+' copy'}); await load(); },'Template duplicated.')} />
       <Button label="Archive" secondary onPress={() => Alert.alert('Archive template?','The template will be hidden from your library. Existing assigned plans will remain.',[{text:'Cancel',style:'cancel'},{text:'Archive',style:'destructive',onPress:()=>action.run(async () => { await request(`/templates/${item.id}`,'DELETE'); await load(); },'Template archived.')}])} /></View>}</Card>)}
     {!items.length && !action.busy && <Text style={styles.body}>No templates yet.</Text>}
   </>;
+}
+
+function ScheduleSummary({schedule}) {
+  return <>{Object.entries(normalizeSchedule(schedule)).map(([day,detail])=><View key={day} style={styles.record}><Text style={styles.label}>{day}</Text>{detail.rest_day?<Text style={styles.body}>Rest day</Text>:<>
+    {detail.workout.map((item,index)=><Text key={'w'+index} style={styles.body}>Workout · {item.exercise||'Exercise'}{item.kind==='duration'?` · ${item.duration||'—'} min`:` · ${item.sets||'—'} sets × ${item.reps||'—'} reps${item.weight?` · ${item.weight} kg`:item.kind==='bodyweight'?' · bodyweight':''}`}{item.notes?` · ${item.notes}`:''}</Text>)}
+    {detail.diet.map((item,index)=><Text key={'d'+index} style={styles.body}>Meal · {item.meal||'Meal'}{item.foods?.length?` · ${item.foods.join(', ')}`:''}{item.quantity?` · ${item.quantity}`:''}{item.notes?` · ${item.notes}`:''}</Text>)}
+    {!detail.workout.length&&!detail.diet.length&&<Text style={styles.body}>No exercises or meals planned.</Text>}
+  </>}</View>)}</>;
 }
 
 function AssignedPlanList({ request, traineeId }) {
@@ -734,29 +900,24 @@ function AssignedPlanList({ request, traineeId }) {
   useEffect(() => { action.run(load); }, [request, traineeId]);
   return <><Text style={styles.heading}>My Workout and Diet Plans</Text><Notice {...action} />
     {!plans.length && !action.busy && <Text style={styles.body}>No training plan has been assigned yet.</Text>}
-    {plans.map(plan => <Card key={plan.id} title={plan.name}><Text style={styles.body}>{plan.instructions}</Text>
-      {Object.entries(plan.schedule || {}).map(([day, schedule]) => <View key={day} style={styles.record}><Text style={styles.label}>{day}</Text>
-        {typeof schedule==='string'?<Text style={styles.body}>{schedule}</Text>:schedule?.rest_day?<Text style={styles.body}>Rest day</Text>:<>
-          {(Array.isArray(schedule?.workout)?schedule.workout:schedule?.workout?[schedule.workout]:[]).map((item,index)=><Text key={'w'+index} style={styles.body}>Workout · {typeof item==='string'?item:[item.exercise||item.name,item.sets&&`${item.sets} sets`,item.reps&&`${item.reps} reps`,item.weight&&item.weight,item.duration&&`${item.duration} min`,item.instructions].filter(Boolean).join(' · ')}</Text>)}
-          {(Array.isArray(schedule?.diet)?schedule.diet:schedule?.diet?[schedule.diet]:[]).map((item,index)=><Text key={'d'+index} style={styles.body}>Meal · {typeof item==='string'?item:[item.meal_type||item.type,item.food||item.items,item.quantity,item.unit,item.instructions].filter(Boolean).join(' · ')}</Text>)}
-          {!schedule?.workout?.length&&!schedule?.diet?.length&&<Text style={styles.body}>{JSON.stringify(schedule)}</Text>}
-        </>}</View>)}
+    {plans.map(plan => <Card key={plan.id} title={plan.name}>{!!plan.instructions&&<Text style={styles.body}>{plan.instructions}</Text>}
+      <ScheduleSummary schedule={plan.schedule}/>
     </Card>)}
   </>;
 }
 
 function TemplateAssigner({request,traineeId}) {
-  const [templates,setTemplates]=useState([]);const [plans,setPlans]=useState([]);const [selected,setSelected]=useState(null);const [editing,setEditing]=useState(null);const [name,setName]=useState('');const [schedule,setSchedule]=useState('{}');const [instructions,setInstructions]=useState('');const action=useAction();
+  const [templates,setTemplates]=useState([]);const [plans,setPlans]=useState([]);const [selected,setSelected]=useState(null);const [editing,setEditing]=useState(null);const [name,setName]=useState('');const [schedule,setSchedule]=useState(()=>normalizeSchedule({}));const [instructions,setInstructions]=useState('');const action=useAction();
   const load=()=>Promise.all([request('/templates'),request(`/trainees/${traineeId}/assigned-plans`)]).then(([saved,assigned])=>{setTemplates(saved);setPlans(assigned);});
   useEffect(()=>{action.run(load);},[request,traineeId]);
   return <><Card title={editing?'Edit assigned plan':'Assign a training plan'}><Text style={styles.body}>Choose a private template or create a new plan. Each assigned copy is independent.</Text>
-    {!editing&&templates.map(item=><Button key={item.id} label={item.name+(selected===item.id?' · selected':'')} secondary={selected!==item.id} onPress={()=>{setSelected(item.id);setName(item.name);setSchedule(JSON.stringify(item.schedule||{},null,2));setInstructions(item.instructions||'');}} />)}
-    <Field label="Assigned plan name" value={name} onChangeText={setName} /><Field label="Customize day-wise schedule (JSON)" value={schedule} onChangeText={setSchedule} multiline />
+    {!editing&&templates.map(item=><Button key={item.id} label={item.name+(selected===item.id?' · selected':'')} secondary={selected!==item.id} onPress={()=>{setSelected(item.id);setName(item.name);setSchedule(normalizeSchedule(item.schedule));setInstructions(item.instructions||'');}} />)}
+    <Field label="Assigned plan name" value={name} onChangeText={setName} /><ScheduleEditor value={schedule} onChange={setSchedule}/>
     <Field label="Additional instructions" value={instructions} onChangeText={setInstructions} multiline/>
-    <Button label={editing?'Save assigned plan':'Assign plan copy'} disabled={action.busy||!name.trim()} onPress={()=>action.run(async()=>{let parsed;try{parsed=JSON.parse(schedule||'{}');}catch{throw new Error('Enter a valid JSON schedule.');}const data={name,schedule:parsed,instructions,template_id:selected};await request(editing?`/trainees/${traineeId}/assigned-plans/${editing}`:`/trainees/${traineeId}/assigned-plans`,editing?'PUT':'POST',data);setName('');setSchedule('{}');setInstructions('');setSelected(null);setEditing(null);await load();},editing?'Assigned plan updated.':'Plan assigned.')} />
-    {editing&&<Button label="Cancel editing" secondary onPress={()=>{setEditing(null);setName('');setSchedule('{}');setInstructions('');}}/>}<Notice {...action}/>
+    <Button label={editing?'Save assigned plan':'Assign plan copy'} disabled={action.busy||!name.trim()} onPress={()=>action.run(async()=>{const data={name,schedule:serializeSchedule(schedule),instructions,template_id:selected};await request(editing?`/trainees/${traineeId}/assigned-plans/${editing}`:`/trainees/${traineeId}/assigned-plans`,editing?'PUT':'POST',data);setName('');setSchedule(normalizeSchedule({}));setInstructions('');setSelected(null);setEditing(null);await load();},editing?'Assigned plan updated.':'Plan assigned.')} />
+    {editing&&<Button label="Cancel editing" secondary onPress={()=>{setEditing(null);setName('');setSchedule(normalizeSchedule({}));setInstructions('');}}/>}<Notice {...action}/>
   </Card>
-  <Card title="Assigned plans">{!plans.length&&!action.busy&&<Text style={styles.body}>No plans assigned yet.</Text>}{plans.map(plan=><View key={plan.id} style={styles.record}><Text style={styles.label}>{plan.name}</Text><View style={styles.row}><Button label="Edit" secondary onPress={()=>{setEditing(plan.id);setName(plan.name);setSchedule(JSON.stringify(plan.schedule||{},null,2));setInstructions(plan.instructions||'');}}/><Button label="Remove" secondary onPress={()=>Alert.alert('Remove assigned plan?','The assigned copy will be archived. Workout history will stay available.',[{text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>action.run(async()=>{await request(`/trainees/${traineeId}/assigned-plans/${plan.id}`,'DELETE');await load();},'Plan removed.')}])}/></View></View>)}</Card></>;
+  <Card title="Assigned plans">{!plans.length&&!action.busy&&<Text style={styles.body}>No plans assigned yet.</Text>}{plans.map(plan=><View key={plan.id} style={styles.record}><Text style={styles.label}>{plan.name}</Text><View style={styles.row}><Button label="Edit" secondary onPress={()=>{setEditing(plan.id);setName(plan.name);setSchedule(normalizeSchedule(plan.schedule));setInstructions(plan.instructions||'');}}/><Button label="Remove" secondary onPress={()=>Alert.alert('Remove assigned plan?','The assigned copy will be archived. Workout history will stay available.',[{text:'Cancel',style:'cancel'},{text:'Remove',style:'destructive',onPress:()=>action.run(async()=>{await request(`/trainees/${traineeId}/assigned-plans/${plan.id}`,'DELETE');await load();},'Plan removed.')}])}/></View></View>)}</Card></>;
 }
 
 function ProfilePanel({ user, request, onSaved, onSignOut, signingOut }) {
@@ -769,27 +930,38 @@ function ProfilePanel({ user, request, onSaved, onSignOut, signingOut }) {
     <Button label="Sign out" secondary disabled={signingOut} onPress={onSignOut}/></Card>;
 }
 
-function AssociationPanel({request,kind}) {
+function AssociationPanel({request,kind,user,onLeft}) {
   const [data,setData]=useState(null);const action=useAction();
   useEffect(()=>{action.run(()=>request('/me/association').then(setData));},[request]);
-  if(kind==='gym')return <Card title="My Gym"><Notice {...action}/>{data?.gym?<><Text style={styles.body}>{data.gym.name}</Text><Text style={styles.body}>Your account is associated with this gym.</Text></>:!action.busy&&<Text style={styles.body}>You have not joined a gym yet. Find a gym to submit a membership request.</Text>}</Card>;
+  if(kind==='gym')return <Card title="My Gym"><Notice {...action}/>{data?.gym?<><Text style={styles.body}>{data.gym.name}</Text><Text style={styles.body}>Your account is associated with this gym.</Text><Button label="Leave gym" secondary disabled={action.busy} onPress={()=>Alert.alert('Leave this gym?','Your account and workout history will remain. Your trainer assignment will end. Membership payment records are retained; no refund will be initiated.',[
+      {text:'Cancel',style:'cancel'},{text:'Leave gym',style:'destructive',onPress:()=>action.run(async()=>{const result=await request('/me/leave-gym','POST');onLeft();Alert.alert('You left the gym',user.role==='trainer'?`${result.affected_trainees.length} trainee(s) were unassigned. The owner was notified. Your templates and history remain.`:'Your account, workout history, and membership records remain. The owner was notified; no refund was initiated.');},'You left the gym.')},
+    ])}/></>:!action.busy&&<Text style={styles.body}>You have not joined a gym yet. Find a gym to submit a membership request.</Text>}</Card>;
   return <Card title="My Trainer"><Notice {...action}/>{data?.trainer?<><Text style={styles.body}>{data.trainer.name}</Text><Text style={styles.body}>{data.trainer.email}</Text></>:!action.busy&&<Text style={styles.body}>No trainer has been assigned yet.</Text>}</Card>;
 }
 
+function NotificationsPanel({request}) {
+  const [items,setItems]=useState([]);const action=useAction();
+  const load=()=>request('/owner/notifications').then(setItems);
+  useEffect(()=>{action.run(load);},[request]);
+  return <><Notice {...action}/>{!items.length&&!action.busy&&<Text style={styles.body}>No gym notifications.</Text>}{items.map(item=><Card key={item.id} title={item.kind==='member_left'?'Member left the gym':'Gym update'}><Text style={styles.body}>{item.message}</Text>
+    {item.details?.affected_trainees?.map(person=><Text key={person.id} style={styles.body}>Needs trainer reassignment · {person.name}</Text>)}<Text style={styles.body}>{item.created_at}</Text>
+    {!item.read&&<Button label="Mark as read" secondary onPress={()=>action.run(async()=>{await request(`/owner/notifications/${item.id}/read`,'PUT',{});await load();},'Notification marked as read.')}/>}</Card>)}</>;
+}
+
 function GymProfileManager({request}) {
-  const [gym,setGym]=useState(null);const [location,setLocation]=useState(null);const [facilities,setFacilities]=useState('');const [images,setImages]=useState('');const action=useAction();
-  const load=async()=>{const result=await request('/my-gym');setGym(result);setLocation({latitude:result.latitude,longitude:result.longitude,address:result.address,city:result.city,state:result.state,postal_code:result.postal_code});setFacilities((result.facilities||[]).join(', '));setImages((result.images||[]).join('\n'));};
+  const [gym,setGym]=useState(null);const [location,setLocation]=useState(null);const [facilities,setFacilities]=useState([]);const [images,setImages]=useState([]);const action=useAction();
+  const load=async()=>{const result=await request('/my-gym');setGym(result);setLocation({latitude:result.latitude,longitude:result.longitude,address:result.address,city:result.city,state:result.state,postal_code:result.postal_code});setFacilities(result.facilities||[]);setImages(result.images||[]);};
   useEffect(()=>{action.run(load);},[request]);
   if(!gym)return <Card title="Gym profile"><Notice {...action}/></Card>;
   return <Card title="Gym profile"><Field label="Gym name" value={gym.name} onChangeText={name=>setGym({...gym,name})}/>
     <LocationPicker value={location} onChange={setLocation} request={request} showAddressFields/>
     <Field label="Contact information" value={gym.contact||''} onChangeText={contact=>setGym({...gym,contact})}/>
-    <Field label="Facilities, separated by commas" value={facilities} onChangeText={setFacilities} placeholder="Weights, showers, sauna"/>
-    <Field label="Gym image URLs, one per line" value={images} onChangeText={setImages} multiline/>
+    <TagEditor label="Facilities" values={facilities} onChange={setFacilities} placeholder="Add a facility"/>
+    <StringListEditor label="Gym image URLs" values={images} onChange={setImages} placeholder="https://example.com/gym.jpg"/>
     <Button label={gym.active?'Gym active · tap to deactivate':'Gym inactive · tap to activate'} secondary={!gym.active} onPress={()=>setGym({...gym,active:!gym.active})}/>
     <Button label={gym.discoverable?'Visible in gym discovery · tap to hide':'Hidden from discovery · tap to show'} secondary={!gym.discoverable} onPress={()=>setGym({...gym,discoverable:!gym.discoverable})}/>
     <Notice {...action}/><Button label="Save gym profile" disabled={action.busy||!location?.address||!location?.city} onPress={()=>action.run(async()=>{
-      const saved=await request('/my-gym','PUT',{gym_name:gym.name,latitude:location.latitude,longitude:location.longitude,address:location.address,city:location.city,state:location.state||'',postal_code:location.postal_code||'',contact:gym.contact||'',facilities:facilities.split(',').map(v=>v.trim()).filter(Boolean),images:images.split('\n').map(v=>v.trim()).filter(Boolean),active:gym.active,discoverable:gym.discoverable});setGym(saved);setLocation({latitude:saved.latitude,longitude:saved.longitude,address:saved.address,city:saved.city,state:saved.state,postal_code:saved.postal_code});
+      const saved=await request('/my-gym','PUT',{gym_name:gym.name,latitude:location.latitude,longitude:location.longitude,address:location.address,city:location.city,state:location.state||'',postal_code:location.postal_code||'',contact:gym.contact||'',facilities:facilities.map(v=>v.trim()).filter(Boolean),images:images.map(v=>v.trim()).filter(Boolean),active:gym.active,discoverable:gym.discoverable});setGym(saved);setLocation({latitude:saved.latitude,longitude:saved.longitude,address:saved.address,city:saved.city,state:saved.state,postal_code:saved.postal_code});
     },'Gym profile saved.')}/>
   </Card>;
 }
@@ -800,7 +972,7 @@ function OwnerAds({ request }) {
   return <><Card title={editing?'Edit trainer job':'Create trainer job'}>
     <Field label="Job title" value={title} onChangeText={setTitle} />
     <Text style={styles.label}>Gender requirement</Text><View style={styles.row}>{[['male','Male'],['female','Female'],['any','Any']].map(([value,label])=><Button key={value} label={label} secondary={gender!==value} onPress={()=>setGender(value)}/>)}</View>
-    <Field label="Required qualifications" value={qualifications} onChangeText={setQualifications} multiline/><Field label="Experience requirements" value={experience} onChangeText={setExperience}/><Field label="Salary or range" value={salary} onChangeText={setSalary}/><Field label="Employment type" value={employmentType} onChangeText={setEmploymentType}/><Field label="Job description" value={description} onChangeText={setDescription} multiline/><Field label="Contact information" value={contact} onChangeText={setContact}/>
+    <Field label="Required qualifications" value={qualifications} onChangeText={setQualifications} multiline/><Field label="Experience requirements" value={experience} onChangeText={setExperience}/><Field label="Salary or range" value={salary} onChangeText={setSalary}/><Text style={styles.label}>Employment type</Text><View style={styles.row}>{['Full-time','Part-time','Contract','Temporary'].map(value=><Button key={value} label={value} secondary={employmentType!==value} onPress={()=>setEmploymentType(value)}/>)}</View><Field label="Job description" value={description} onChangeText={setDescription} multiline/><Field label="Contact information" value={contact} onChangeText={setContact}/>
     <Text style={styles.body}>Job location uses the address saved in My Gym.</Text>
     <Button label={status==='open'?'Recruitment open · tap to close':'Recruitment closed · tap to reopen'} secondary={status!=='open'} onPress={()=>setStatus(v=>v==='open'?'closed':'open')}/>
     <Button label={editing?'Save job changes':'Publish job'} disabled={action.busy||!title.trim()} onPress={()=>action.run(async()=>{const details={gender,qualifications,experience,salary,employment_type:employmentType,description,contact};await request(editing?`/owner/ads/${editing}`:'/owner/ads',editing?'PUT':'POST',{title,details,published:true,status});setTitle('');setQualifications('');setExperience('');setSalary('');setDescription('');setContact('');setStatus('open');setEditing(null);await load();},editing?'Job updated.':'Job published.')} /></Card>
@@ -854,9 +1026,9 @@ export function GymMate({ variant, apiUrl }) {
     return result;
   }, [base, token]);
 
-  const ownerPages=[['home','Dashboard'],['gym','My gym'],['trainers','Trainers'],['trainees','Trainees'],['profiles','Add member'],['forms','Forms'],['memberships','Memberships'],['ads','Jobs'],['requests','Requests']];
+  const ownerPages=[['home','Dashboard'],['gym','My gym'],['trainers','Trainers'],['trainees','Trainees'],['profiles','Add member'],['forms','Forms'],['memberships','Memberships'],['ads','Jobs'],['requests','Requests'],['notifications','Notifications']];
   const trainerPages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainees','My trainees'],['plans','Workout and diet management']]:[]),['templates','Training plan templates'],['jobs','Find jobs'],['applications','My applications'],['settings','Settings']];
-  const traineePages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainer','My trainer'],['assigned','My workout and diet plans']]:[]),['gyms','Find gyms'],['applications','Membership requests'],['settings','Settings']];
+  const traineePages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainer','My trainer'],['assigned','My workout and diet plans']]:[]),['gyms','Find gyms'],['applications','Membership requests'],['workouts','Workout log'],['workout-progress','Workout progress'],['settings','Settings']];
   const navigation=session?.user.role==='owner'?ownerPages:session?.user.role==='trainer'?trainerPages:traineePages;
   const pageTitle=page==='home'?(session?.user.role==='owner'?'Dashboard':session?.user.role==='trainee'?(tab==='progress'?'Progress':'Today'):'My trainees'):
     (navigation?.find(item=>item[0]===page)?.[1]||page);
@@ -887,9 +1059,12 @@ export function GymMate({ variant, apiUrl }) {
                 : page === 'applications' ? <Applications request={request} role={session.user.role} />
                 : page === 'templates' ? <TemplateManager request={request} />
                 : page === 'trainees' || page === 'plans' ? <MemberList request={request} owner={false} />
-                : page === 'gym' ? <AssociationPanel request={request} kind="gym" />
+                : page === 'gym' ? <AssociationPanel request={request} kind="gym" user={session.user} onLeft={()=>{setSession(current=>({...current,user:{...current.user,gym_id:null,trainer_id:null,membership_id:null,membership_start:null,membership_end:null,forms_pending:0,form_complete:true}}));setPage('home');}} />
                 : page === 'trainer' ? <AssociationPanel request={request} kind="trainer" />
                 : page === 'assigned' ? <AssignedPlanList request={request} traineeId={session.user.id} />
+                : page === 'workouts' ? <WorkoutTracker request={request} traineeId={session.user.id} />
+                : page === 'workout-progress' ? <WorkoutAnalytics request={request} traineeId={session.user.id} />
+                : page === 'notifications' ? <NotificationsPanel request={request} />
                 : page === 'settings' ? <Card title="Settings"><Text style={styles.body}>Account settings</Text></Card>
                 : session.user.role === 'trainee' ? (
                 <>
@@ -930,6 +1105,32 @@ const styles = StyleSheet.create({
   drawerItemText: { color: palette.text, fontSize: 16, fontWeight: '600' },
   drawerItemTextActive: { color: palette.background, fontWeight: '800' },
   cardHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  screenNav: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  navSpacer: { width: 46 },
+  resultSummary: { borderRadius: 12, padding: 12, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line },
+  inlineInput: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  tag: { minHeight: 36, flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: 18, paddingLeft: 12, paddingRight: 8, backgroundColor: palette.background, borderWidth: 1, borderColor: palette.line },
+  tagText: { color: palette.text, fontSize: 14 },
+  tagRemove: { color: palette.accent, fontWeight: '900', fontSize: 20, paddingHorizontal: 4 },
+  scheduleDay: { gap: 10, padding: 12, backgroundColor: palette.background, borderRadius: 14, borderWidth: 1, borderColor: palette.line },
+  exerciseCard: { gap: 10, padding: 12, borderRadius: 14, backgroundColor: palette.background, borderWidth: 1, borderColor: palette.line },
+  setRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  setNumber: { color: palette.accent, fontWeight: '900', width: 22, textAlign: 'center' },
+  stepper: { minHeight: 42, flexDirection: 'row', alignItems: 'center', backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, borderRadius: 10 },
+  stepButton: { width: 32, height: 40, alignItems: 'center', justifyContent: 'center' },
+  stepText: { color: palette.accent, fontSize: 21, fontWeight: '900' },
+  stepInput: { minWidth: 45, maxWidth: 70, textAlign: 'center', color: palette.text, fontSize: 15, paddingHorizontal: 4, paddingVertical: 6 },
+  completeToggle: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center', borderRadius: 20, borderWidth: 1, borderColor: palette.line },
+  completeToggleActive: { backgroundColor: palette.accent, borderColor: palette.accent },
+  completeText: { color: palette.text, fontSize: 18, fontWeight: '900' },
+  completeTextActive: { color: palette.background },
+  removeSet: { width: 30, height: 38, alignItems: 'center', justifyContent: 'center' },
+  metric: { color: palette.accent, fontSize: 15, fontWeight: '800', padding: 8, backgroundColor: palette.background, borderRadius: 9 },
+  chartRow: { minHeight: 32, flexDirection: 'row', alignItems: 'center', gap: 7 },
+  chartDate: { width: 42, color: palette.muted, fontSize: 11 },
+  chartBar: { minWidth: 4, maxWidth: '72%', height: 14, borderRadius: 7, backgroundColor: palette.accent },
+  chartBarSecondary: { backgroundColor: '#70B6A1' },
+  chartValue: { color: palette.text, fontSize: 12, fontWeight: '700' },
   overflowButton: { width: 42, height: 42, borderRadius: 21, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.background, borderWidth: 1, borderColor: palette.line },
   overflowText: { color: palette.text, fontWeight: '900', fontSize: 24, lineHeight: 26 },
   product: { fontSize: 43, fontWeight: '900', color: palette.accent, letterSpacing: -1.8 },

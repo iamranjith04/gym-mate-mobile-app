@@ -171,3 +171,101 @@ class GymWorkflowTest(unittest.TestCase):
                      price=75, description="Access", benefits="Classes", active=True)
         detail = self.request("GET", f"/members/{trainee['user']['id']}", 200, owner)
         self.assertEqual(detail["membership_history"][0]["price"], 50)
+
+    def test_archived_forms_are_preserved_restorable_and_not_assignable(self):
+        owner = self.request("POST", "/gyms", 201, name="Owner", gym_name="Gym",
+                             **self.gym_location(), **self.account("owner@example.com"))["token"]
+        form = self.request("POST", "/forms", 201, owner, name="Goals", role="trainee",
+                            fields=[{"id":"goal","label":"Goal","type":"text"}])
+        member = self.request("POST", "/members", 201, owner, name="Trainee", role="trainee",
+                              form_ids=[form["id"]], **self.account("trainee@example.com"))
+        self.request("DELETE", f"/forms/{form['id']}", 204, owner)
+        visible = self.request("GET", "/forms", 200, owner)
+        self.assertTrue(next(item for item in visible if item["id"] == form["id"])["archived"])
+        self.request("POST", "/members", 422, owner, name="Another trainee", role="trainee",
+                     form_ids=[form["id"]], **self.account("another@example.com"))
+        trainee_token=self.request("POST", "/login", 200, **self.account("trainee@example.com"))["token"]
+        assigned=self.request("GET", "/me/forms", 200, trainee_token)["forms"]
+        self.assertEqual([item["id"] for item in assigned],[form["id"]])
+        self.assertFalse(assigned[0]["submitted"])
+        self.request("POST", f"/forms/{form['id']}/restore", 200, owner)
+        self.request("POST", "/members", 201, owner, name="Another trainee", role="trainee",
+                     form_ids=[form["id"]], **self.account("another@example.com"))
+
+    def test_rejoining_another_gym_keeps_previous_form_assignments_private(self):
+        first_owner=self.request("POST","/gyms",201,name="First owner",gym_name="First gym",
+                                 **self.gym_location(),**self.account("first@example.com"))["token"]
+        old_form=self.request("POST","/forms",201,first_owner,name="Old gym form",role="trainee",
+                              fields=[{"id":"answer","label":"Answer","type":"text"}])
+        account=self.account("returning@example.com")
+        self.request("POST","/register",201,name="Returning trainee",role="trainee",**account)
+        self.request("POST","/members",201,first_owner,name="Returning trainee",role="trainee",
+                     form_ids=[old_form["id"]],**account)
+        trainee_token=self.request("POST","/login",200,**account)["token"]
+        self.request("POST","/me/leave-gym",200,trainee_token)
+        self.assertEqual(self.request("GET","/me/forms",200,trainee_token)["forms"],[])
+        second_owner=self.request("POST","/gyms",201,name="Second owner",gym_name="Second gym",
+                                  **self.gym_location("Other city",13.0,77.6),**self.account("second@example.com"))["token"]
+        new_form=self.request("POST","/forms",201,second_owner,name="New gym form",role="trainee",
+                              fields=[{"id":"new","label":"New answer","type":"text"}])
+        self.request("POST","/members",201,second_owner,name="Returning trainee",role="trainee",
+                     form_ids=[new_form["id"]],**account)
+        current=self.request("GET","/me/forms",200,trainee_token)["forms"]
+        self.assertEqual([item["id"] for item in current],[new_form["id"]])
+        owner_members=self.request("GET","/members",200,second_owner)
+        self.assertEqual([item["id"] for item in owner_members[0]["forms"]],[new_form["id"]])
+
+    def test_leaving_gym_notifies_owner_and_revokes_previous_trainer_access(self):
+        owner = self.request("POST", "/gyms", 201, name="Owner", gym_name="Gym",
+                             **self.gym_location(), **self.account("owner@example.com"))["token"]
+        trainer_account = self.account("trainer@example.com")
+        trainer = self.request("POST", "/members", 201, owner, name="Trainer", role="trainer",
+                               **trainer_account)
+        trainee_account = self.account("trainee@example.com")
+        trainee = self.request("POST", "/members", 201, owner, name="Trainee", role="trainee",
+                               trainer_id=trainer["id"], **trainee_account)
+        trainer_token = self.request("POST", "/login", 200, **trainer_account)["token"]
+        trainee_token = self.request("POST", "/login", 200, **trainee_account)["token"]
+        path=f"/trainees/{trainee['id']}/plans/2026-12-10"
+        self.request("PUT", path, 200, trainer_token, workout="Squats", diet="")
+        self.request("POST", "/me/leave-gym", 200, trainer_token)
+        self.request("GET", f"/trainees/{trainee['id']}/history", 404, trainer_token)
+        notifications=self.request("GET", "/owner/notifications", 200, owner)
+        self.assertEqual(notifications[0]["details"]["affected_trainees"][0]["id"],trainee["id"])
+        self.request("POST", "/me/leave-gym", 200, trainee_token)
+        self.request("GET", "/trainees/{}/history".format(trainee["id"]), 200, trainee_token)
+        self.request("GET", f"/members/{trainee['id']}", 404, owner)
+
+    def test_workout_sessions_support_per_set_values_and_role_boundaries(self):
+        trainee_account=self.account("workout@example.com")
+        trainee=self.request("POST","/register",201,name="Independent",role="trainee",**trainee_account)
+        token=trainee["token"]
+        session=self.request("POST","/workout-sessions",201,token,workout_date="2026-12-10",status="completed",exercises=[{
+            "name":"Chest press","exercise_type":"weighted","sets":[
+                {"set_number":1,"weight_kg":10,"repetitions":15,"completed":True},
+                {"set_number":2,"weight_kg":20,"repetitions":15,"completed":True},
+                {"set_number":3,"weight_kg":25,"repetitions":12,"completed":True}] }])
+        self.assertEqual([row["weight_kg"] for row in session["exercises"][0]["sets"]],[10,20,25])
+        analytics=self.request("GET","/workout-progress?trainee_id={}&exercise=Chest%20press".format(trainee["user"]["id"]),200,token)
+        chest=analytics["exercises"][0]
+        self.assertEqual(chest["max_weight_kg"],25)
+        self.assertEqual(chest["total_volume"],10*15+20*15+25*12)
+        self.request("PUT",f"/workout-sessions/{session['id']}",403,token,workout_date="2026-12-10",status="draft")
+
+    def test_job_discovery_does_not_depend_on_gym_directory_visibility(self):
+        owner=self.request("POST","/gyms",201,name="Owner",gym_name="Hiring gym",
+                           **self.gym_location(),**self.account("owner@example.com"))["token"]
+        gym=self.request("GET","/my-gym",200,owner)
+        self.request("PUT","/my-gym",200,owner,gym_name=gym["name"],latitude=gym["latitude"],longitude=gym["longitude"],
+                     address=gym["address"],city=gym["city"],state=gym["state"],postal_code=gym["postal_code"],
+                     contact="",facilities=[],images=[],active=True,discoverable=False)
+        account=self.account("trainer@example.com")
+        trainer=self.request("POST","/register",201,name="Trainer",role="trainer",**account)["token"]
+        job=self.request("POST","/owner/ads",201,owner,title="Strength coach",published=True,details={
+            "gender":"any","qualifications":"CPT","experience":"2 years","salary":"$50k",
+            "employment_type":"Full-time","description":"Coach members","contact":"jobs@example.test"})
+        nearby=self.request("GET","/jobs/discover?latitude=12.9716&longitude=77.5946&radius_m=2000",200,trainer)
+        self.assertEqual([item["id"] for item in nearby],[job["id"]])
+        self.request("PUT",f"/owner/ads/{job['id']}",200,owner,title=job["title"],details=job["details"],published=True,status="closed")
+        closed=self.request("GET","/jobs/discover?latitude=12.9716&longitude=77.5946&radius_m=2000",200,trainer)
+        self.assertEqual(closed,[])
