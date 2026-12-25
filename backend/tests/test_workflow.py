@@ -93,10 +93,12 @@ class GymWorkflowTest(unittest.TestCase):
                              **self.gym_location(), **self.account("owner@example.com"))["token"]
         joined = self.request("POST", "/members", 201, owner, name="Independent Trainer",
                               role="trainer", **account)
-        self.assertEqual(joined["id"], created["user"]["id"])
-        self.assertIsNotNone(joined["gym_id"])
+        self.assertIsNone(self.request("GET", "/me/association", 200, created["token"])["gym"])
+        self.request("POST", f"/me/invitations/{joined['invitation_id']}", 200, created["token"], accept=True)
+        association = self.request("GET", "/me/association", 200, created["token"])
+        self.assertIsNotNone(association["gym"]["id"])
         signed_in = self.request("POST", "/login", 200, **account)
-        self.assertEqual(signed_in["user"]["id"], joined["id"])
+        self.assertEqual(signed_in["user"]["id"], created["user"]["id"])
 
     def test_multiple_ordered_forms_gate_onboarding_until_complete(self):
         owner = self.request("POST", "/gyms", 201, name="Owner", gym_name="Gym",
@@ -199,17 +201,19 @@ class GymWorkflowTest(unittest.TestCase):
                               fields=[{"id":"answer","label":"Answer","type":"text"}])
         account=self.account("returning@example.com")
         self.request("POST","/register",201,name="Returning trainee",role="trainee",**account)
-        self.request("POST","/members",201,first_owner,name="Returning trainee",role="trainee",
+        invitation=self.request("POST","/members",201,first_owner,name="Returning trainee",role="trainee",
                      form_ids=[old_form["id"]],**account)
         trainee_token=self.request("POST","/login",200,**account)["token"]
+        self.request("POST",f"/me/invitations/{invitation['invitation_id']}",200,trainee_token,accept=True)
         self.request("POST","/me/leave-gym",200,trainee_token)
         self.assertEqual(self.request("GET","/me/forms",200,trainee_token)["forms"],[])
         second_owner=self.request("POST","/gyms",201,name="Second owner",gym_name="Second gym",
                                   **self.gym_location("Other city",13.0,77.6),**self.account("second@example.com"))["token"]
         new_form=self.request("POST","/forms",201,second_owner,name="New gym form",role="trainee",
                               fields=[{"id":"new","label":"New answer","type":"text"}])
-        self.request("POST","/members",201,second_owner,name="Returning trainee",role="trainee",
+        invitation=self.request("POST","/members",201,second_owner,name="Returning trainee",role="trainee",
                      form_ids=[new_form["id"]],**account)
+        self.request("POST",f"/me/invitations/{invitation['invitation_id']}",200,trainee_token,accept=True)
         current=self.request("GET","/me/forms",200,trainee_token)["forms"]
         self.assertEqual([item["id"] for item in current],[new_form["id"]])
         owner_members=self.request("GET","/members",200,second_owner)
@@ -250,7 +254,9 @@ class GymWorkflowTest(unittest.TestCase):
         chest=analytics["exercises"][0]
         self.assertEqual(chest["max_weight_kg"],25)
         self.assertEqual(chest["total_volume"],10*15+20*15+25*12)
-        self.request("PUT",f"/workout-sessions/{session['id']}",403,token,workout_date="2026-12-10",status="draft")
+        other=self.request("POST","/register",201,name="Other",role="trainee",**self.account("other@example.com"))["token"]
+        self.request("PUT",f"/workout-sessions/{session['id']}",404,other,workout_date="2026-12-10",status="draft")
+        self.request("PUT",f"/workout-sessions/{session['id']}",200,token,workout_date="2026-12-10",status="draft")
 
     def test_job_discovery_does_not_depend_on_gym_directory_visibility(self):
         owner=self.request("POST","/gyms",201,name="Owner",gym_name="Hiring gym",
@@ -269,3 +275,51 @@ class GymWorkflowTest(unittest.TestCase):
         self.request("PUT",f"/owner/ads/{job['id']}",200,owner,title=job["title"],details=job["details"],published=True,status="closed")
         closed=self.request("GET","/jobs/discover?latitude=12.9716&longitude=77.5946&radius_m=2000",200,trainer)
         self.assertEqual(closed,[])
+
+    def test_invitation_requires_account_consent_and_cannot_be_replayed(self):
+        owner=self.request("POST","/gyms",201,name="Owner",gym_name="Gym",
+                           **self.gym_location(),**self.account("owner@example.com"))["token"]
+        member=self.request("POST","/register",201,name="Trainee",role="trainee",
+                            **self.account("trainee@example.com"))
+        stranger=self.request("POST","/register",201,name="Other",role="trainee",
+                              **self.account("other@example.com"))["token"]
+        invitation=self.request("POST","/members",201,owner,name="Trainee",role="trainee",
+                                email="trainee@example.com")["invitation_id"]
+        self.assertEqual(self.request("GET","/members",200,owner),[])
+        self.request("POST",f"/me/invitations/{invitation}",404,stranger,accept=True)
+        self.request("POST",f"/me/invitations/{invitation}",200,member["token"],accept=True)
+        self.request("POST",f"/me/invitations/{invitation}",404,member["token"],accept=True)
+        self.assertEqual(len(self.request("GET","/members",200,owner)),1)
+
+    def test_password_change_revokes_all_sessions(self):
+        account=self.account("user@example.com")
+        first=self.request("POST","/register",201,name="User",role="trainee",**account)["token"]
+        second=self.request("POST","/login",200,**account)["token"]
+        self.request("POST","/me/password",403,first,current_password="wrong-password",new_password="new-long-password")
+        self.request("POST","/me/password",204,first,current_password=account["password"],new_password="new-long-password")
+        self.request("GET","/me/association",401,first)
+        self.request("GET","/me/association",401,second)
+        self.request("POST","/login",401,**account)
+        self.request("POST","/login",200,email=account["email"],password="new-long-password")
+
+    def test_login_is_throttled(self):
+        for _ in range(10):
+            self.request("POST","/login",401,email="missing@example.com",password="wrong-password")
+        self.request("POST","/login",429,email="missing@example.com",password="wrong-password")
+
+    def test_job_offer_needs_acceptance_and_cannot_be_replayed(self):
+        owner=self.request("POST","/gyms",201,name="Owner",gym_name="Gym",
+                           **self.gym_location(),**self.account("owner@example.com"))["token"]
+        trainer=self.request("POST","/register",201,name="Trainer",role="trainer",
+                             **self.account("trainer@example.com"))["token"]
+        ad=self.request("POST","/owner/ads",201,owner,title="Coach",published=True,details={
+            "gender":"any","qualifications":"CPT","experience":"2 years","salary":"50k",
+            "employment_type":"Full-time","description":"Coaching","contact":"jobs@example.test"})
+        application=self.request("POST",f"/ads/{ad['id']}/apply",201,trainer)
+        path=f"/owner/applications/{application['id']}"
+        self.request("PUT",path,200,owner,status="accepted")
+        self.assertIsNone(self.request("GET","/me/association",200,trainer)["gym"])
+        self.request("PUT",path,409,owner,status="accepted")
+        invite=self.request("GET","/me/invitations",200,trainer)[0]
+        self.request("POST",f"/me/invitations/{invite['id']}",200,trainer,accept=True)
+        self.assertIsNotNone(self.request("GET","/me/association",200,trainer)["gym"])

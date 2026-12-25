@@ -35,6 +35,9 @@ The trainer and trainee Metro servers use ports 8081 and 8082. On Windows, use `
 - The backend is the authority for role and gym access. Preserve authorization checks in routes and validate cross-gym references before writes.
 - SQLite is initialized by the FastAPI lifespan handler. `GYM_MATE_DB` selects the database file; the default is `gym-mate.sqlite3` in the current working directory.
 - The API stores passwords as salted scrypt hashes and stores only digests of session tokens. Preserve those properties when changing authentication.
+- Require account-holder consent for existing-account gym invitations and job offers. Revalidate gym and role relationships before accepting.
+- Preserve authentication throttling, session expiry and revocation. Add regression tests for unauthorized access and replayed invitations.
+- Keep credentials, session tokens and health answers out of security logs. Follow the production deployment guidance in `README.md` for HTTPS and encrypted database storage.
 - Keep date handling in API paths ISO-formatted (`YYYY-MM-DD`). The mobile UI defaults to the device's local date.
 - Shared UI colors, layout, and reusable controls are defined near the top and bottom of `mobile/shared/GymMate.js`.
 - Follow the existing lightweight setup: the repository has no dedicated lint command or separate TypeScript build.
@@ -44,6 +47,6 @@ The trainer and trainee Metro servers use ports 8081 and 8082. On Windows, use `
 - Do not commit generated `node_modules/`, Expo output, virtual environments, local databases, or `.env` files; these are ignored by `.gitignore`.
 - Update `README.md` when setup commands, app behavior, or the documented workflow changes.
 
-Additonal Rules
+Additional rules
 
 - Ask before pushing changes to remote main branch

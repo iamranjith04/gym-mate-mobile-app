@@ -26,6 +26,24 @@ python -m venv .venv
 
 FastAPI serves interactive documentation at [localhost:8000/docs](http://localhost:8000/docs). The service creates `gym-mate.sqlite3` in the working directory. Set `GYM_MATE_DB` before starting the API to use another database path.
 
+### Security and production deployment
+
+The API uses random bearer session tokens. Only their SHA-256 digests are stored in SQLite. Sessions expire after 24 hours or 12 hours of inactivity. Password changes and **Sign out all devices** revoke all sessions. Passwords use versioned scrypt hashes, and existing hashes are upgraded after successful login. The API rate-limits login and registration attempts using the SQLite database. Login limits are 10 attempts per account and 60 per IP within five minutes.
+
+Existing independent accounts must accept a gym invitation before an owner can associate them with a gym. Job approvals also require the applicant to accept the offer. Invitations expire after seven days. Owners can still create new accounts directly using the password entered in the form. Give new users a secure way to change that password immediately.
+
+Before exposing the API publicly
+
+- Terminate TLS at a managed load balancer or reverse proxy. Keep Uvicorn on a private network and allow traffic only from the proxy. Configure trusted proxy addresses explicitly with Uvicorn's `--forwarded-allow-ips` so rate limits use the real client address. Never trust arbitrary forwarded headers.
+- Set `EXPO_PUBLIC_API_URL` to the HTTPS API address when building the mobile apps. Release builds reject HTTP API URLs. Local development can continue using HTTP.
+- Place `GYM_MATE_DB` on a private, encrypted persistent volume. Restrict the directory to the service account and protect backups with encryption and separate key management. New database files are created with mode 0600 where supported. Existing files and directories need their permissions checked separately. SQLite itself does not encrypt database contents.
+- Keep the database and backups out of web-served directories. Test restoration regularly. Never seed a production database.
+- Configure request-size limits, additional traffic controls, TLS security headers and monitoring at the proxy. Restrict access to API documentation if it is not intended to be public. Monitor the `security_events` table through restricted operational access and define a retention policy.
+- Run the service under a dedicated unprivileged account, patch dependencies regularly, and use a single host with a local SQLite file. Load-test the password hashing and rate limits before launch. Shared network filesystems and multiple hosts require a different deployment design.
+- Tokens currently live only in React memory. If persistent sign-in is added, use platform secure storage such as Expo SecureStore and clear it on logout. Do not store tokens in ordinary app storage or logs.
+
+The API cannot configure TLS, disk encryption, backup policies, or an external firewall on its own. These require deployment configuration. This project does not yet include MFA or verified email recovery.
+
 ### Local demo data
 
 For a development database only, run the following from the repository root before starting the API.

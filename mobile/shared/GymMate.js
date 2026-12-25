@@ -508,6 +508,7 @@ function MemberForm({ request, trainers, onAdded }) {
   const [memberships, setMemberships] = useState([]);
   const [formIds, setFormIds] = useState([]);
   const [membershipId, setMembershipId] = useState(null);
+  const [invited, setInvited] = useState(false);
   const action = useAction();
 
   useEffect(() => {
@@ -519,19 +520,20 @@ function MemberForm({ request, trainers, onAdded }) {
   function save() {
     action.run(async () => {
       const member = await request('/members', 'POST', {
-        role, name, email: email.trim(), password,
+        role, name, email: email.trim(), ...(password ? {password} : {}),
         trainer_id: role === 'trainee' ? trainerId : null,
         form_ids: formIds,
         membership_id: role === 'trainee' ? membershipId : null,
       });
-      onAdded(member);
+      setInvited(Boolean(member.invitation_id));
+      if (!member.invitation_id) onAdded(member);
       setName('');
       setEmail('');
       setPassword('');
       setTrainerId(null);
       setFormIds([]);
       setMembershipId(null);
-    }, 'Profile created.');
+    });
   }
 
   return (
@@ -544,7 +546,8 @@ function MemberForm({ request, trainers, onAdded }) {
       </View>
       <Field label="Full name" value={name} onChangeText={setName} />
       <Field label="Email" value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" />
-      <Field label="Sign-in password" value={password} onChangeText={setPassword} secureTextEntry />
+      <Field label="Sign-in password for a new account" value={password} onChangeText={setPassword} secureTextEntry />
+      <Text style={styles.smallBody}>Leave the password blank to invite an existing account.</Text>
       <Text style={styles.label}>Onboarding forms · tap in the order they should appear</Text>
       {forms.filter(form => form.role === role && !form.archived).length === 0 && <Text style={styles.body}>No active {role} forms yet. This profile can join without onboarding forms.</Text>}
       {forms.filter(form => form.role === role && !form.archived).map(form => (
@@ -570,7 +573,8 @@ function MemberForm({ request, trainers, onAdded }) {
         </>
       )}
       <Notice {...action} />
-      <Button label="Create profile" onPress={save} disabled={action.busy} />
+      {!action.busy && !action.error && invited && <Text style={styles.body}>Invitation sent. The account holder must accept it.</Text>}
+      <Button label="Create or invite" onPress={save} disabled={action.busy} />
     </Card>
   );
 }
@@ -1113,12 +1117,44 @@ function TemplateAssigner({request,traineeId}) {
 
 function ProfilePanel({ user, request, onSaved, onSignOut, signingOut }) {
   const [name,setName]=useState(user.name);const [details,setDetails]=useState(user.details||'');const action=useAction();
-  return <Card title="My Profile"><Field label="Full name" value={name} onChangeText={setName} /><Text style={styles.body}>{user.email}</Text>
+  const [currentPassword,setCurrentPassword]=useState('');const [newPassword,setNewPassword]=useState('');
+  return <><Card title="My Profile"><Field label="Full name" value={name} onChangeText={setName} /><Text style={styles.body}>{user.email}</Text>
     <Field label="Profile details" value={details} onChangeText={setDetails} multiline />
     <Text style={styles.body}>{user.gym_id ? 'Associated with a gym' : 'Independent account · no gym joined'}</Text>
     {user.member_code && <Text style={styles.body}>Member code · {user.member_code}</Text>}
     <Notice {...action}/><Button label="Save profile" disabled={action.busy||!name.trim()} onPress={()=>action.run(async()=>{const result=await request('/me/profile','PUT',{name,details});onSaved({...user,...result});},'Profile updated.')} />
-    <Button label="Sign out" secondary disabled={signingOut} onPress={onSignOut}/></Card>;
+    <Button label="Sign out" secondary disabled={signingOut} onPress={onSignOut}/></Card>
+    <Card title="Account security"><Field label="Current password" value={currentPassword} onChangeText={setCurrentPassword} secureTextEntry/>
+      <Field label="New password (at least 12 characters)" value={newPassword} onChangeText={setNewPassword} secureTextEntry/>
+      <Button label="Change password and sign out" disabled={action.busy||!currentPassword||newPassword.length<12} onPress={()=>action.run(async()=>{
+        await request('/me/password','POST',{current_password:currentPassword,new_password:newPassword});await onSignOut();
+      })}/>
+      <Button label="Sign out all devices" secondary disabled={action.busy} onPress={()=>action.run(async()=>{
+        await request('/me/logout-all','POST');await onSignOut();
+      })}/>
+    </Card></>;
+}
+
+function InvitationsPanel({request,onAccepted}) {
+  const [items,setItems]=useState([]);const action=useAction();
+  const load=()=>request('/me/invitations').then(setItems);
+  useEffect(()=>{action.run(load);},[request]);
+  const respond=(id,accept)=>action.run(async()=>{
+    const result=await request('/me/invitations/'+id,'POST',{accept});
+    if(accept){onAccepted(result.user);return;}
+    await load();
+  });
+  return <Card title="Gym invitations"><Notice {...action}/>{items.map(item=><View key={item.id} style={styles.record}>
+    <Text style={styles.body}>{item.gym_name}</Text>
+    {item.membership&&<Text style={styles.body}>{item.membership.name} · {item.membership.price} · {item.membership.duration_days} days</Text>}
+    {item.trainer&&<Text style={styles.body}>Trainer · {item.trainer}</Text>}
+    <View style={styles.row}>
+      <Button label="Accept" disabled={action.busy} onPress={()=>respond(item.id,true)}/>
+      <Button label="Decline" secondary disabled={action.busy} onPress={()=>respond(item.id,false)}/>
+    </View></View>)}
+    {!items.length&&!action.busy&&<Text style={styles.body}>No pending invitations.</Text>}
+    <Button label="Refresh invitations" secondary disabled={action.busy} onPress={()=>action.run(load)}/>
+  </Card>;
 }
 
 function AssociationPanel({request,kind,user,onLeft}) {
@@ -1195,6 +1231,7 @@ export function GymMate({ variant, apiUrl }) {
     ? 'http://10.0.2.2:8000' : 'http://localhost:8000')).replace(/\/$/, '');
 
   const request = React.useCallback(async (path, method = 'GET', body, auth = token) => {
+    if (!__DEV__ && !base.startsWith('https://')) throw new Error('Production API must use HTTPS.');
     const headers = { Accept: 'application/json' };
     if (auth) headers.Authorization = 'Bearer ' + auth;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -1230,7 +1267,7 @@ export function GymMate({ variant, apiUrl }) {
     setPage(key);setMenuOpen(false);
     scrollRef.current?.scrollTo({y:0,animated:false});
   }
-  async function doSignOut(){await signOut.run(async()=>{await request('/logout','POST');setSession(null);setPage('home');setMenuOpen(false);});}
+  async function doSignOut(){await signOut.run(async()=>{try {await request('/logout','POST');} finally {setSession(null);setPage('home');setMenuOpen(false);}});}
 
   return <SafeAreaProvider>
     <SafeAreaView style={styles.screen}>
@@ -1273,6 +1310,8 @@ export function GymMate({ variant, apiUrl }) {
           :page==='notifications'?<NotificationsPanel request={request} />
           :page==='settings'?<Card title="Settings"><Text style={styles.body}>Account settings</Text></Card>
           :null}
+        {session && page==='home' && role!=='owner' && !session.user.gym_id && session.user.form_complete!==false &&
+          <InvitationsPanel request={request} onAccepted={user=>{setSession(current=>({...current,user}));navigate('home');}}/>}
         {session&&<Notice {...signOut} />}
       </ScrollView>
       {session&&session.user.form_complete!==false&&<>
