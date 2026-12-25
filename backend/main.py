@@ -9,6 +9,7 @@ import sqlite3
 import time
 import math
 import threading
+import sys
 from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest, urlopen
 from typing import Literal, Optional
@@ -42,6 +43,18 @@ def database():
 
 @asynccontextmanager
 async def lifespan(app):
+    from .media import backend as media_backend
+    media_backend()
+    if os.getenv("GYM_MATE_ENV") == "production":
+        from .jobs import cipher
+        cipher()
+        if not os.getenv("GYM_MATE_PUBLIC_URL","").startswith("https://"):
+            raise RuntimeError("Production requires an HTTPS GYM_MATE_PUBLIC_URL.")
+        endpoint=os.getenv("GYM_MATE_S3_ENDPOINT","")
+        if endpoint and not endpoint.startswith("https://"):
+            raise RuntimeError("Production S3 endpoints must use HTTPS.")
+        if os.getenv("GYM_MATE_MAIL_DIR") or not os.getenv("GYM_MATE_SMTP_HOST"):
+            raise RuntimeError("Production requires SMTP and must not use a local mailbox.")
     with database() as db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS gyms (
@@ -271,6 +284,10 @@ async def lifespan(app):
                   AND e.start_date=COALESCE(u.membership_start,date('now'))
                   AND e.end_date=COALESCE(u.membership_end,date('now','+' || m.duration_days || ' days'))
             )""")
+        from .extended import initialize
+        initialize(db)
+        from .migrations import migrate
+        migrate(db)
     yield
 
 
@@ -457,6 +474,8 @@ class MembershipRequestData(BaseModel):
 
 
 class AssignedPlanData(BaseModel):
+    start_date: Optional[date] = None
+    duration_days: Optional[int] = Field(default=None, gt=0, le=3650)
     name: str = Field(default="", max_length=120)
     schedule: dict[str, object] = Field(default_factory=dict)
     instructions: str = Field(default="", max_length=4000)
@@ -480,6 +499,8 @@ class WorkoutExerciseData(BaseModel):
 
 
 class WorkoutSessionData(BaseModel):
+    client_id: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    revision: Optional[int] = Field(default=None, ge=1)
     workout_date: date
     status: Literal["draft", "completed"] = "draft"
     notes: str = Field(default="", max_length=4000)
@@ -588,7 +609,7 @@ def current_user(request: Request, credentials: HTTPAuthorizationCredentials = D
                 now = int(time.time())
                 db.execute("UPDATE sessions SET last_seen=? WHERE digest=? AND last_seen<?",
                     (now, digest_token(credentials.credentials), now - 300))
-        if user:
+        if user and user["email_verified_at"] is not None:
             user = dict(user)
             if user["gym_id"] is not None:
                 with database() as db:
@@ -596,7 +617,7 @@ def current_user(request: Request, credentials: HTTPAuthorizationCredentials = D
                         WHERE uf.user_id=? AND f.gym_id=? AND uf.submitted=0""", (user["id"],user["gym_id"])).fetchone()[0]
                 user["forms_pending"] = pending
                 user["form_complete"] = pending == 0
-                if pending and not (request.url.path.startswith("/me/form") or request.url.path.startswith("/me/forms") or request.url.path in ("/login", "/logout", "/me/association", "/me/leave-gym", "/me/logout-all")):
+                if pending and not (request.url.path.startswith("/me/form") or request.url.path.startswith("/me/forms") or request.url.path in ("/login", "/logout", "/me", "/me/privacy", "/me/association", "/me/leave-gym", "/me/logout-all")):
                     raise HTTPException(403, "Complete your required profile forms first")
             return user
     raise HTTPException(401, "Sign in to continue")
@@ -635,24 +656,10 @@ def issue_session(db, user):
     return {"token": token, "user": result}
 
 
-@app.post("/gyms", status_code=201)
-def register_gym(data: GymRegistration, request: Request):
-    throttle(request, "registration")
-    if not data.gym_name.strip():
-        raise HTTPException(422, "Enter a gym name")
-    with database() as db:
-        gym_id = db.execute("""INSERT INTO gyms(name,location_lat,location_lon,address,city,state,postal_code,discoverable)
-            VALUES (?,?,?,?,?,?,?,1)""",(data.gym_name.strip(),data.latitude,data.longitude,data.address.strip(),
-            data.city.strip(),data.state.strip(),data.postal_code.strip())).lastrowid
-        return issue_session(db, create_user(db, data, gym_id, "owner"))
-
-
-@app.post("/register", status_code=201)
-def register_independent(data: IndependentRegistration, request: Request):
-    throttle(request, "registration")
-    with database() as db:
-        user = create_user(db, data, None, data.role)
-        return issue_session(db, user)
+@app.post("/gyms", status_code=410)
+@app.post("/register", status_code=410)
+def retired_registration():
+    raise HTTPException(410, "Use email-verified registration.")
 
 
 @app.get("/me/association")
@@ -665,8 +672,8 @@ def my_association(user=Depends(current_user)):
 
 @app.post("/me/leave-gym")
 def leave_gym(user=Depends(current_user)):
-    if user["role"] not in ("trainer","trainee"):
-        raise HTTPException(403,"Only trainers and trainees can leave a gym")
+    if user["role"] not in ("trainer","trainee","receptionist"):
+        raise HTTPException(403,"Only gym members can leave a gym")
     if user["gym_id"] is None:
         raise HTTPException(409,"You are not associated with a gym")
     with database() as db:
@@ -677,16 +684,21 @@ def leave_gym(user=Depends(current_user)):
         affected=[]
         if user["role"]=="trainer":
             affected=[dict(row) for row in db.execute("SELECT id,name FROM users WHERE gym_id=? AND role='trainee' AND trainer_id=? ORDER BY name",(gym_id,user["id"]))]
+            for person in affected:
+                revoke_shares(db, person["id"], gym_id, user["id"])
             db.execute("UPDATE users SET trainer_id=NULL WHERE gym_id=? AND role='trainee' AND trainer_id=?",(gym_id,user["id"]))
         else:
+            revoke_shares(db, user["id"], gym_id)
+            db.execute("UPDATE membership_offers SET status='revoked' WHERE user_id=? AND gym_id=? AND status='pending'", (user["id"],gym_id))
             db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",(user["id"],gym_id))
+        archive_forms(db, user["id"], gym_id)
         message=(f"Trainer {user['name']} left {gym['name']}; {len(affected)} trainee(s) need reassignment."
                  if user["role"]=="trainer" else f"Trainee {user['name']} left {gym['name']}.")
         details={"user_id":user["id"],"name":user["name"],"role":user["role"],"affected_trainees":affected}
         db.execute("INSERT INTO gym_notifications(gym_id,owner_id,kind,message,details) VALUES (?,?,?,?,?)",
             (gym_id,owner["id"],"member_left",message,json.dumps(details)))
         db.execute("""UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,
-            membership_start=NULL,membership_end=NULL,form_id=NULL,form_submitted=1
+            membership_start=NULL,membership_end=NULL,form_id=NULL,form_answers='{}',form_submitted=1
             WHERE id=? AND gym_id=?""",(user["id"],gym_id))
         return {"left":True,"gym_id":gym_id,"affected_trainees":affected}
 
@@ -844,13 +856,16 @@ def request_gym_membership(gym_id:int,data:MembershipRequestData,user=Depends(cu
         if user["gym_id"] is not None: raise HTTPException(409,"Leave your current gym before requesting another membership")
         if data.membership_id is not None and not db.execute("SELECT 1 FROM memberships WHERE id=? AND gym_id=? AND active=1",(data.membership_id,gym_id)).fetchone():
             raise HTTPException(422,"Select an active membership plan from this gym")
+        quote = db.execute("SELECT name,price,duration_days,benefits FROM memberships WHERE id=?",
+                           (data.membership_id,)).fetchone() if data.membership_id else None
+        quote_json = json.dumps(dict(quote)) if quote else None
         prior=db.execute("SELECT id,status FROM membership_requests WHERE gym_id=? AND user_id=?",(gym_id,user["id"])).fetchone()
         if prior:
             if prior["status"]=="pending": raise HTTPException(409,"You already have a pending request for this gym")
-            db.execute("UPDATE membership_requests SET status='pending',membership_id=?,created_at=CURRENT_TIMESTAMP WHERE id=?",(data.membership_id,prior["id"]))
+            db.execute("UPDATE membership_requests SET status='pending',membership_id=?,plan_quote=?,created_at=CURRENT_TIMESTAMP WHERE id=?",(data.membership_id,quote_json,prior["id"]))
             key=prior["id"]
         else:
-            key=db.execute("INSERT INTO membership_requests(gym_id,user_id,membership_id) VALUES (?,?,?)",(gym_id,user["id"],data.membership_id)).lastrowid
+            key=db.execute("INSERT INTO membership_requests(gym_id,user_id,membership_id,plan_quote) VALUES (?,?,?,?)",(gym_id,user["id"],data.membership_id,quote_json)).lastrowid
         return {"id":key,"gym_id":gym_id,"status":"pending"}
 
 
@@ -876,6 +891,7 @@ def owner_membership_requests(user=Depends(current_user)):
 def decide_membership_request(request_id:int,data:MembershipRequestDecision,user=Depends(current_user)):
     require_role(user,"owner")
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         row=db.execute("SELECT * FROM membership_requests WHERE id=? AND gym_id=?",(request_id,user["gym_id"])).fetchone()
         if not row: raise HTTPException(404,"Membership request unavailable")
         if row["status"]!="pending": raise HTTPException(409,"This request has already been reviewed")
@@ -887,6 +903,9 @@ def decide_membership_request(request_id:int,data:MembershipRequestDecision,user
             if row["membership_id"] is not None:
                 plan=db.execute("SELECT * FROM memberships WHERE id=? AND gym_id=? AND active=1",(row["membership_id"],user["gym_id"])).fetchone()
                 if not plan: raise HTTPException(409,"The requested plan is no longer available")
+                quote = json.loads(row["plan_quote"]) if row["plan_quote"] else None
+                if not quote or any(plan[k] != v for k,v in quote.items()):
+                    raise HTTPException(409,"Membership terms changed. Reject this request and ask the trainee to request again.")
                 start=date.today();end=start+timedelta(days=plan["duration_days"])
                 db.execute("UPDATE users SET membership_id=?,membership_start=?,membership_end=? WHERE id=?",(plan["id"],start.isoformat(),end.isoformat(),row["user_id"]))
                 db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
@@ -898,6 +917,7 @@ def decide_membership_request(request_id:int,data:MembershipRequestDecision,user
             assign_forms(db,row["user_id"],[form["id"] for form in forms])
             db.execute("UPDATE users SET form_id=?,form_submitted=? WHERE id=?",(forms[0]["id"] if forms else None,int(not forms),row["user_id"]))
         db.execute("UPDATE membership_requests SET status=? WHERE id=?",(data.status,request_id))
+        notify(db, row["user_id"], "membership", "Your membership request was reviewed.")
         return {"id":request_id,"status":data.status}
 
 
@@ -924,6 +944,8 @@ def login(data: Credentials, request: Request):
             with database() as audit_db:
                 audit(audit_db, "login_failed", user["id"] if user else None)
             raise HTTPException(401, "Incorrect email or password")
+        if user["email_verified_at"] is None:
+            raise HTTPException(403, "Verify your email before signing in.")
         db.execute("BEGIN IMMEDIATE")
         latest = db.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
         if not latest or latest["password"] != stored:
@@ -952,6 +974,7 @@ def change_password(data: PasswordChange, request: Request, user=Depends(current
             raise HTTPException(403, "Current password is incorrect")
         db.execute("UPDATE users SET password=? WHERE id=?", (password_hash(data.new_password), user["id"]))
         db.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
+        db.execute("UPDATE account_tokens SET used_at=? WHERE email=? AND used_at IS NULL", (int(time.time()), user["email"]))
         audit(db, "password_changed", user["id"])
 
 
@@ -972,13 +995,17 @@ def members(user=Depends(current_user)):
             )
             results = []
             for row in rows:
-                item = profile(row, include_answers=True)
+                item = profile(row)
                 assigned = db.execute("""SELECT uf.form_id,uf.position,uf.answers,uf.submitted,f.name,f.fields
                     FROM user_forms uf JOIN forms f ON f.id=uf.form_id WHERE uf.user_id=? AND f.gym_id=? ORDER BY uf.position""",(row["id"],user["gym_id"])).fetchall()
-                item["forms"] = [{"id":a["form_id"],"position":a["position"],"name":a["name"],"answers":json.loads(a["answers"] or "{}"),"submitted":bool(a["submitted"]),"fields":json.loads(a["fields"])} for a in assigned]
+                shared = share_allowed(db, row["id"], user["gym_id"], user["id"], "forms")
+                if shared and assigned:
+                    require_share(db, user, row["id"], "forms")
+                item["forms"] = [{"id":a["form_id"],"position":a["position"],"name":a["name"],"submitted":bool(a["submitted"]),
+                    **({"answers":json.loads(a["answers"] or "{}"),"fields":json.loads(a["fields"])} if shared else {})} for a in assigned]
                 item["forms_pending"] = sum(not a["submitted"] for a in assigned)
                 item["form_complete"] = item["forms_pending"] == 0
-                if assigned:
+                if assigned and shared:
                     item["form_fields"] = json.loads(assigned[0]["fields"])
                     item["form_answers"] = json.loads(assigned[0]["answers"] or "{}")
                 results.append(item)
@@ -992,62 +1019,9 @@ def members(user=Depends(current_user)):
         return [profile(row) for row in rows]
 
 
-@app.post("/members", status_code=201)
-def add_member(data: Member, user=Depends(current_user)):
-    require_role(user, "owner")
-    with database() as db:
-        membership_start = membership_end = None
-        form_ids = list(dict.fromkeys(data.form_ids or ([data.form_id] if data.form_id else [])))
-        for form_id in form_ids:
-            if not db.execute("SELECT 1 FROM forms WHERE id = ? AND gym_id = ? AND role = ? AND archived=0",
-                              (form_id, user["gym_id"], data.role)).fetchone():
-                raise HTTPException(422, "Select forms for this role from your gym")
-        membership = None
-        if data.membership_id is not None:
-            membership = db.execute(
-            "SELECT id,name,duration_days,price,benefits FROM memberships WHERE id = ? AND gym_id = ? AND active=1",
-            (data.membership_id, user["gym_id"]),
-            ).fetchone()
-            if not membership:
-                raise HTTPException(422, "Select a membership from your gym")
-        if data.membership_id is not None:
-            start = data.membership_start or date.today()
-            end = data.membership_end or (start + timedelta(days=membership["duration_days"]))
-            if end < start:
-                raise HTTPException(422, "Membership end date must be on or after its start date")
-            membership_start, membership_end = start.isoformat(), end.isoformat()
-        trainer_id = None
-        if data.role == "trainee" and data.trainer_id is not None:
-            trainer = db.execute(
-                "SELECT id FROM users WHERE id = ? AND gym_id = ? AND role = 'trainer'",
-                (data.trainer_id, user["gym_id"]),
-            ).fetchone()
-            if not trainer:
-                raise HTTPException(422, "Select a trainer from your gym")
-            trainer_id = trainer["id"]
-        member = db.execute("SELECT * FROM users WHERE email=?",(data.email.lower(),)).fetchone()
-        if member:
-            if member["role"] != data.role or member["gym_id"] is not None:
-                raise HTTPException(409,"This email is already associated with an account or gym")
-            invitation = create_invitation(db, user["gym_id"], member["id"], {
-                "form_ids": form_ids, "trainer_id": trainer_id, "details": data.details.strip(),
-                "membership_id": data.membership_id, "membership_start": membership_start,
-                "membership_end": membership_end,
-            })
-            return {"invitation_id": invitation, "status": "pending"}
-        member = create_user(db, data, user["gym_id"], data.role, trainer_id, data.details,
-                             form_ids[0] if form_ids else None, data.membership_id,
-                             membership_start, membership_end)
-        assign_forms(db,member["id"],form_ids)
-        if membership is not None:
-            db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
-                price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
-                (member["id"],user["gym_id"],membership["id"],membership["name"],membership["duration_days"],
-                 membership["price"],membership["benefits"],membership_start,membership_end))
-        result = profile(member)
-        result["forms_pending"] = pending_form_count(db,member["id"],user["gym_id"])
-        result["form_complete"] = result["forms_pending"] == 0
-        return result
+@app.post("/members", status_code=410)
+def retired_member_creation():
+    raise HTTPException(410, "Use the email invitation endpoint.")
 
 
 def create_invitation(db, gym_id, user_id, payload):
@@ -1152,6 +1126,8 @@ def member_detail(member_id:int,user=Depends(current_user)):
         if not row: raise HTTPException(404,"Member unavailable")
         result=profile(row)
         result["membership_history"]=[dict(item) for item in db.execute("SELECT * FROM membership_enrollments WHERE user_id=? AND gym_id=? ORDER BY created_at DESC",(member_id,user["gym_id"]))]
+        if user["role"] != "owner":
+            result.pop("membership_history", None)
         return result
 
 
@@ -1163,14 +1139,21 @@ def update_member(member_id:int,data:MemberUpdate,user=Depends(current_user)):
     with database() as db:
         member=db.execute("SELECT * FROM users WHERE id=? AND gym_id=? AND role!='owner'",(member_id,user["gym_id"])).fetchone()
         if not member: raise HTTPException(404,"Member unavailable")
+        if data.membership_id != member["membership_id"]:
+            raise HTTPException(409, "Send a membership offer for the member to accept.")
         trainer_id=None
         if member["role"]=="trainee" and data.trainer_id is not None:
             trainer=db.execute("SELECT id FROM users WHERE id=? AND gym_id=? AND role='trainer'",(data.trainer_id,user["gym_id"])).fetchone()
             if not trainer: raise HTTPException(422,"Select a trainer from this gym")
             trainer_id=trainer["id"]
+            limit=db.execute("SELECT max_trainees FROM workload_limits WHERE trainer_id=?",(trainer_id,)).fetchone()
+            count=db.execute("SELECT COUNT(*) FROM users WHERE trainer_id=? AND gym_id=? AND id<>?",
+                             (trainer_id,user["gym_id"],member_id)).fetchone()[0]
+            if limit and count>=limit["max_trainees"]:
+                raise HTTPException(409,"This trainer has reached their workload limit.")
         plan=None;start=end=None
         if data.membership_id is not None:
-            plan=db.execute("SELECT * FROM memberships WHERE id=? AND gym_id=? AND active=1",(data.membership_id,user["gym_id"])).fetchone()
+            plan=db.execute("SELECT * FROM memberships WHERE id=? AND gym_id=? AND (active=1 OR id=?)",(data.membership_id,user["gym_id"],member["membership_id"])).fetchone()
             if not plan: raise HTTPException(422,"Select an active membership from your gym")
             if member["membership_id"]==data.membership_id:
                 start=data.membership_start.isoformat() if data.membership_start else member["membership_start"]
@@ -1180,6 +1163,8 @@ def update_member(member_id:int,data:MemberUpdate,user=Depends(current_user)):
                 end_date=data.membership_end or start_date+timedelta(days=plan["duration_days"])
                 if end_date<start_date: raise HTTPException(422,"Membership end date must be on or after its start date")
                 start,end=start_date.isoformat(),end_date.isoformat()
+        if member["role"] == "trainee" and member["trainer_id"] and member["trainer_id"] != trainer_id:
+            revoke_shares(db, member_id, user["gym_id"], member["trainer_id"])
         db.execute("UPDATE users SET name=?,details=?,trainer_id=?,membership_id=?,membership_start=?,membership_end=? WHERE id=?",
             (name,data.details.strip(),trainer_id,data.membership_id,start,end,member_id))
         if plan is not None and member["membership_id"]!=data.membership_id:
@@ -1196,10 +1181,15 @@ def remove_member(member_id:int,user=Depends(current_user)):
         member=db.execute("SELECT id,role FROM users WHERE id=? AND gym_id=? AND role!='owner'",(member_id,user["gym_id"])).fetchone()
         if not member: raise HTTPException(404,"Member unavailable")
         if member["role"]=="trainer":
+            for person in db.execute("SELECT id FROM users WHERE gym_id=? AND trainer_id=?",(user["gym_id"],member_id)).fetchall():
+                revoke_shares(db, person["id"], user["gym_id"], member_id)
             db.execute("UPDATE users SET trainer_id=NULL WHERE gym_id=? AND trainer_id=?",(user["gym_id"],member_id))
         if member["role"]=="trainee":
+            revoke_shares(db, member_id, user["gym_id"])
+            db.execute("UPDATE membership_offers SET status='revoked' WHERE user_id=? AND gym_id=? AND status='pending'", (member_id,user["gym_id"]))
             db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",(member_id,user["gym_id"]))
-        db.execute("UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,membership_start=NULL,membership_end=NULL,form_id=NULL,form_submitted=1 WHERE id=?",(member_id,))
+        archive_forms(db, member_id, user["gym_id"])
+        db.execute("UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,membership_start=NULL,membership_end=NULL,form_id=NULL,form_answers='{}',form_submitted=1 WHERE id=?",(member_id,))
 
 
 @app.get("/forms")
@@ -1407,8 +1397,10 @@ def assign_template(trainee_id: int, data: AssignedPlanData, user=Depends(curren
         schedule=data.schedule if data.schedule else (json.loads(template["schedule"]) if template else {})
         instructions=data.instructions or (template["instructions"] if template else "")
         # Store a snapshot so future template edits cannot affect this trainee.
-        key = db.execute("INSERT INTO assigned_plans(trainee_id,trainer_id,template_id,name,schedule,instructions) VALUES (?,?,?,?,?,?)",
-            (trainee_id,user["id"],data.template_id,name,json.dumps(schedule),instructions)).lastrowid
+        key = db.execute("INSERT INTO assigned_plans(trainee_id,trainer_id,template_id,name,schedule,instructions,start_date,duration_days) VALUES (?,?,?,?,?,?,?,?)",
+            (trainee_id,user["id"],data.template_id,name,json.dumps(schedule),instructions,
+             (data.start_date or date.today()).isoformat(),data.duration_days or (template["duration_days"] if template else 7))).lastrowid
+        notify(db, trainee_id, "plan", "Your trainer assigned a training plan.")
         return {"id":key,"trainee_id":trainee_id,"name":name,"schedule":schedule,"instructions":instructions}
 
 
@@ -1416,7 +1408,10 @@ def assign_template(trainee_id: int, data: AssignedPlanData, user=Depends(curren
 def get_assigned_plans(trainee_id: int, user=Depends(current_user)):
     with database() as db:
         check_trainee(db,user,trainee_id)
-        rows=db.execute("SELECT * FROM assigned_plans WHERE trainee_id=? AND active=1 ORDER BY created_at DESC",(trainee_id,))
+        if user["role"] == "trainer":
+            rows=db.execute("SELECT * FROM assigned_plans WHERE trainee_id=? AND trainer_id=? AND active=1 ORDER BY created_at DESC",(trainee_id,user["id"]))
+        else:
+            rows=db.execute("SELECT * FROM assigned_plans WHERE trainee_id=? AND active=1 ORDER BY created_at DESC",(trainee_id,))
         return [dict(row,schedule=json.loads(row["schedule"])) for row in rows]
 
 
@@ -1426,9 +1421,11 @@ def edit_assigned_plan(trainee_id:int,plan_id:int,data:AssignedPlanData,user=Dep
     with database() as db:
         if not data.name.strip(): raise HTTPException(422,"Enter a plan name")
         check_trainee(db,user,trainee_id)
-        result=db.execute("UPDATE assigned_plans SET name=?,schedule=?,instructions=? WHERE id=? AND trainee_id=? AND trainer_id=?",
-            (data.name,json.dumps(data.schedule),data.instructions,plan_id,trainee_id,user["id"]))
+        result=db.execute("UPDATE assigned_plans SET name=?,schedule=?,instructions=?,start_date=COALESCE(?,start_date),duration_days=COALESCE(?,duration_days) WHERE id=? AND trainee_id=? AND trainer_id=?",
+            (data.name,json.dumps(data.schedule),data.instructions,data.start_date.isoformat() if data.start_date else None,
+             data.duration_days,plan_id,trainee_id,user["id"]))
         if not result.rowcount: raise HTTPException(404,"Assigned plan unavailable")
+        notify(db, trainee_id, "plan", "Your trainer updated a training plan.")
         return {"id":plan_id,"name":data.name,"schedule":data.schedule,"instructions":data.instructions}
 
 
@@ -1713,11 +1710,27 @@ def workout_session_payload(db,session):
 
 def write_workout_session(db,trainee_id,data,session_id=None):
     validate_workout_session(data)
+    db.execute("BEGIN IMMEDIATE")
     if session_id is None:
-        key=db.execute("INSERT INTO workout_sessions(trainee_id,workout_date,status,notes) VALUES (?,?,?,?)",
-            (trainee_id,data.workout_date.isoformat(),data.status,data.notes.strip())).lastrowid
+        if data.client_id:
+            prior=db.execute("SELECT session_id FROM workout_idempotency WHERE user_id=? AND client_id=?",
+                             (trainee_id,data.client_id)).fetchone()
+            if prior:
+                row=db.execute("SELECT * FROM workout_sessions WHERE id=? AND trainee_id=? AND archived=0",
+                               (prior["session_id"],trainee_id)).fetchone()
+                if not row: raise HTTPException(409,"This draft was removed.")
+                return workout_session_payload(db,row)
+        key=db.execute("INSERT INTO workout_sessions(trainee_id,workout_date,status,notes,record_gym_id) VALUES (?,?,?,?,(SELECT gym_id FROM users WHERE id=?))",
+            (trainee_id,data.workout_date.isoformat(),data.status,data.notes.strip(),trainee_id)).lastrowid
+        if data.client_id:
+            db.execute("INSERT INTO workout_idempotency VALUES (?,?,?)",(trainee_id,data.client_id,key))
     else:
-        result=db.execute("UPDATE workout_sessions SET workout_date=?,status=?,notes=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND trainee_id=? AND archived=0",
+        current=db.execute("SELECT revision FROM workout_sessions WHERE id=? AND trainee_id=? AND archived=0",
+                           (session_id,trainee_id)).fetchone()
+        if not current: raise HTTPException(404,"Workout session unavailable")
+        if data.revision is not None and current["revision"]!=data.revision:
+            raise HTTPException(409,"This workout changed on another device. Reload before editing.")
+        result=db.execute("UPDATE workout_sessions SET workout_date=?,status=?,notes=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND trainee_id=? AND archived=0",
             (data.workout_date.isoformat(),data.status,data.notes.strip(),session_id,trainee_id))
         if not result.rowcount: raise HTTPException(404,"Workout session unavailable")
         key=session_id
@@ -1746,6 +1759,11 @@ def list_workout_sessions(trainee_id:Optional[int]=None,date_from:Optional[date]
     if date_from: clauses.append("workout_date>=?");args.append(date_from.isoformat())
     if date_to: clauses.append("workout_date<=?");args.append(date_to.isoformat())
     with database() as db:
+        if user["role"] == "trainer":
+            require_share(db, user, target, "workouts")
+            if not share_allowed(db, target, user["gym_id"], user["id"], "past_workouts"):
+                clauses.append("record_gym_id=?")
+                args.append(user["gym_id"])
         sessions=db.execute("SELECT * FROM workout_sessions WHERE "+" AND ".join(clauses)+" ORDER BY workout_date DESC,id DESC",args).fetchall()
         payload=[workout_session_payload(db,item) for item in sessions]
         if exercise:
@@ -1830,7 +1848,10 @@ def workout_progress(trainee_id:Optional[int]=None,exercise:Optional[str]=None,d
 def get_plan(trainee_id: int, day: date, user=Depends(current_user)):
     with database() as db:
         check_trainee(db, user, trainee_id)
-        return read_plan(db, trainee_id, day.isoformat())
+        result = read_plan(db, trainee_id, day.isoformat())
+        if user["role"] == "trainer" and result and result["record_gym_id"] != user["gym_id"]:
+            raise HTTPException(403, "Previous gym plans are private.")
+        return result
 
 
 @app.put("/trainees/{trainee_id}/plans/{day}")
@@ -1842,12 +1863,13 @@ def save_plan(trainee_id: int, day: date, data: Plan, user=Depends(current_user)
     with database() as db:
         check_trainee(db, user, trainee_id)
         db.execute("""
-            INSERT INTO plans (trainee_id, day, workout, diet) VALUES (?, ?, ?, ?)
+            INSERT INTO plans (trainee_id, day, workout, diet, record_gym_id) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (trainee_id, day) DO UPDATE SET
                 workout_done = CASE WHEN workout = excluded.workout THEN workout_done ELSE 0 END,
                 diet_done = CASE WHEN diet = excluded.diet THEN diet_done ELSE 0 END,
-                workout = excluded.workout, diet = excluded.diet
-        """, (trainee_id, day.isoformat(), workout, diet))
+                workout = excluded.workout, diet = excluded.diet, record_gym_id=excluded.record_gym_id
+        """, (trainee_id, day.isoformat(), workout, diet, user["gym_id"]))
+        notify(db, trainee_id, "plan", "Your daily plan was updated.")
         return read_plan(db, trainee_id, day.isoformat())
 
 
@@ -1870,14 +1892,21 @@ def complete_plan(trainee_id: int, day: date, data: Completion, user=Depends(cur
 def history(trainee_id: int, user=Depends(current_user)):
     with database() as db:
         check_trainee(db, user, trainee_id)
+        if user["role"] == "trainer":
+            require_share(db, user, trainee_id, "progress")
+        scope = ""
+        args = [trainee_id]
+        if user["role"] == "trainer" and not share_allowed(db, trainee_id, user["gym_id"], user["id"], "past_progress"):
+            scope = " AND record_gym_id=?"
+            args.append(user["gym_id"])
         plans = db.execute(
             """SELECT day, workout != '' AS has_workout, diet != '' AS has_diet,
-               workout_done, diet_done FROM plans WHERE trainee_id = ? ORDER BY day DESC""",
-            (trainee_id,),
+               workout_done, diet_done FROM plans WHERE trainee_id = ?""" + scope + " ORDER BY day DESC",
+            args,
         )
         progress = db.execute(
-            "SELECT day, weight_kg, notes FROM progress WHERE trainee_id = ? ORDER BY day DESC",
-            (trainee_id,),
+            "SELECT day, weight_kg, notes FROM progress WHERE trainee_id = ?" + scope + " ORDER BY day DESC",
+            args,
         )
         return {"plans": [dict(row) for row in plans], "progress": [dict(row) for row in progress]}
 
@@ -1891,7 +1920,20 @@ def log_progress(trainee_id: int, day: date, data: Progress, user=Depends(curren
     with database() as db:
         check_trainee(db, user, trainee_id)
         db.execute("""
-            INSERT INTO progress VALUES (?, ?, ?, ?)
+            INSERT INTO progress(trainee_id,day,weight_kg,notes,record_gym_id) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (trainee_id, day) DO UPDATE SET
                 weight_kg = excluded.weight_kg, notes = excluded.notes
-        """, (trainee_id, day.isoformat(), data.weight_kg, notes))
+        """, (trainee_id, day.isoformat(), data.weight_kg, notes, user["gym_id"]))
+
+
+from .extended import install
+install(app, sys.modules[__name__])
+notify = sys.modules[__name__].notify
+revoke_shares = sys.modules[__name__].revoke_shares
+archive_forms = sys.modules[__name__].archive_forms
+
+from .product import install as install_product
+install_product(app, sys.modules[__name__])
+
+from .media import install as install_media
+install_media(app, sys.modules[__name__])

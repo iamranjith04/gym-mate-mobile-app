@@ -1,0 +1,77 @@
+services:
+  api:
+    build: .
+    image: gym-mate-api:local
+    restart: unless-stopped
+    environment: &app-env
+      GYM_MATE_ENV: ${GYM_MATE_ENV:-development}
+      GYM_MATE_DB: /data/gym-mate.sqlite3
+      GYM_MATE_MEDIA_DIR: /data/media
+      GYM_MATE_STORAGE: ${GYM_MATE_STORAGE:-local}
+      GYM_MATE_PUBLIC_URL: ${GYM_MATE_PUBLIC_URL:-}
+      GYM_MATE_S3_BUCKET: ${GYM_MATE_S3_BUCKET:-}
+      GYM_MATE_S3_REGION: ${GYM_MATE_S3_REGION:-}
+      GYM_MATE_S3_SSE: ${GYM_MATE_S3_SSE-AES256}
+      GYM_MATE_S3_ENDPOINT: ${GYM_MATE_S3_ENDPOINT:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      GYM_MATE_JOB_KEY: ${GYM_MATE_JOB_KEY:?Run scripts/configure.py first}
+      GYM_MATE_MAIL_DIR: ${GYM_MATE_MAIL_DIR-/data/mail}
+      GYM_MATE_MAIL_FROM: ${GYM_MATE_MAIL_FROM:-Gym Mate <noreply@gymmate.local>}
+      GYM_MATE_SMTP_HOST: ${GYM_MATE_SMTP_HOST:-}
+      GYM_MATE_SMTP_PORT: ${GYM_MATE_SMTP_PORT:-587}
+      GYM_MATE_SMTP_USER: ${GYM_MATE_SMTP_USER:-}
+      GYM_MATE_SMTP_PASSWORD: ${GYM_MATE_SMTP_PASSWORD:-}
+      GYM_MATE_DELETION_GRACE_DAYS: ${GYM_MATE_DELETION_GRACE_DAYS:-7}
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
+      GYM_MATE_TRUSTED_PROXIES: ${GYM_MATE_TRUSTED_PROXIES:-127.0.0.1,172.30.47.10}
+    ports:
+      - "127.0.0.1:${GYM_MATE_PORT:-8000}:8000"
+    volumes:
+      - gym-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+  worker:
+    build: .
+    image: gym-mate-api:local
+    restart: unless-stopped
+    command: ["python", "-m", "backend.jobs"]
+    environment: *app-env
+    volumes:
+      - gym-data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+  proxy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      GYM_MATE_DOMAIN: ${GYM_MATE_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      default:
+        ipv4_address: 172.30.47.10
+    depends_on:
+      api:
+        condition: service_healthy
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.47.0/24
+volumes:
+  gym-data:
+  caddy-data:
+  caddy-config:

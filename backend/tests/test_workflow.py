@@ -12,6 +12,11 @@ class GymWorkflowTest(unittest.TestCase):
     def setUp(self):
         folder = self.enter_context_for_test(tempfile.TemporaryDirectory())
         self.enter_context_for_test(patch.dict("os.environ", {"GYM_MATE_DB": str(Path(folder) / "test.sqlite3")}))
+        self.mail = {}
+        self.enter_context_for_test(patch("backend.extended.deliver",
+            side_effect=lambda email, subject, body: self.mail.__setitem__(email, body.split()[-1])))
+        self.accounts = set()
+        self.invites = set()
         self.client = self.enter_context_for_test(TestClient(app))
 
     def enter_context_for_test(self, manager):
@@ -27,6 +32,37 @@ class GymWorkflowTest(unittest.TestCase):
                 "city": city, "state": "Test state", "postal_code": "560001"}
 
     def request(self, method, path, expected, token=None, **body):
+        # Fixture helpers exercise the email flows while keeping workflow tests concise.
+        if method == "POST" and path in ("/gyms", "/register"):
+            email = body["email"].lower()
+            role = "owner" if path == "/gyms" else body["role"]
+            gym = {k: body[k] for k in ("gym_name","latitude","longitude","address","city","state","postal_code") if k in body}
+            self.request("POST", "/auth/register/start", 200, email=email, name=body["name"], role=role, gym=gym)
+            result = self.request("POST", "/auth/register/complete", 200, token=self.mail[email],
+                                  password=body["password"])
+            self.accounts.add(email)
+            return result
+        if method == "POST" and path == "/members":
+            email = body["email"].lower()
+            invite_body = {k: body[k] for k in ("email","role","trainer_id","membership_id","form_ids") if k in body}
+            response = self.request("POST", "/members/invite", expected, token, **invite_body)
+            if expected != 201:
+                return response
+            self.invites.add(response["invitation_id"])
+            if email in self.accounts:
+                return response
+            session = self.request("POST", "/auth/invitation/complete", 200,
+                token=self.mail[email], password=body["password"], name=body["name"])
+            self.accounts.add(email)
+            return session["user"]
+        if method == "POST" and path.startswith("/me/invitations/"):
+            invite_id = int(path.rsplit("/", 1)[1])
+            if invite_id in self.invites:
+                path = f"/me/email-invites/{invite_id}"
+        # Keyword token is also a JSON field for the public token endpoints.
+        if path in ("/auth/register/complete", "/auth/invitation/complete"):
+            body["token"] = token
+            token = None
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         response = self.client.request(method, path, json=body or None, headers=headers)
         self.assertEqual(response.status_code, expected, response.text)
@@ -45,6 +81,8 @@ class GymWorkflowTest(unittest.TestCase):
         coach = self.request("POST", "/login", 200, **trainer_account)["token"]
         client = self.request("POST", "/login", 200, **trainee_account)["token"]
         self.assertEqual(self.request("GET", "/members", 200, coach), [trainee])
+        for category in ("workouts", "progress"):
+            self.request("PUT", "/me/privacy", 200, client, recipient_id=trainer["id"], category=category, allowed=True)
         path = '/trainees/' + str(trainee["id"])
         date = "/2026-12-05"
         plan = path + "/plans" + date
@@ -323,3 +361,85 @@ class GymWorkflowTest(unittest.TestCase):
         invite=self.request("GET","/me/invitations",200,trainer)[0]
         self.request("POST",f"/me/invitations/{invite['id']}",200,trainer,accept=True)
         self.assertIsNotNone(self.request("GET","/me/association",200,trainer)["gym"])
+
+    def test_recovery_tokens_are_single_use_and_revoke_sessions(self):
+        account = self.account("recover@example.com")
+        session = self.request("POST", "/register", 201, name="Recover", role="trainee", **account)
+        self.request("POST", "/auth/forgot-password", 200, email="missing@example.com")
+        self.assertNotIn("missing@example.com", self.mail)
+        self.request("POST", "/auth/forgot-password", 200, email=account["email"])
+        code = self.mail[account["email"]]
+        response = self.client.post("/auth/reset-password", json={"token": code, "password": "new-long-password"})
+        self.assertEqual(response.status_code, 200, response.text)
+        replay = self.client.post("/auth/reset-password", json={"token": code, "password": "another-long-password"})
+        self.assertEqual(replay.status_code, 400)
+        self.request("GET", "/me", 401, session["token"])
+        self.request("POST", "/login", 200, email=account["email"], password="new-long-password")
+
+    def test_registration_requires_mailbox_proof_and_legacy_routes_are_closed(self):
+        response = self.client.post("/register", json={"name":"User","role":"trainee",**self.account("x@example.com")})
+        self.assertEqual(response.status_code, 410)
+        self.request("POST", "/auth/register/start", 200, name="User", role="trainee", email="x@example.com")
+        code = self.mail["x@example.com"]
+        self.request("POST", "/login", 401, **self.account("x@example.com"))
+        response = self.client.post("/auth/register/complete", json={"token": code, "password": "a-long-password"})
+        self.assertEqual(response.status_code, 200, response.text)
+        replay = self.client.post("/auth/register/complete", json={"token": code, "password": "another-long-password"})
+        self.assertEqual(replay.status_code, 400)
+
+    def test_privacy_grants_can_be_revoked_and_do_not_expose_old_gym_workouts(self):
+        owner = self.request("POST", "/gyms", 201, name="Owner", gym_name="Gym",
+                             **self.gym_location(), **self.account("owner@example.com"))["token"]
+        coach = self.request("POST", "/members", 201, owner, name="Coach", role="trainer", **self.account("coach@example.com"))
+        person = self.request("POST", "/members", 201, owner, name="Trainee", role="trainee",
+                              trainer_id=coach["id"], **self.account("person@example.com"))
+        trainer = self.request("POST", "/login", 200, **self.account("coach@example.com"))["token"]
+        trainee = self.request("POST", "/login", 200, **self.account("person@example.com"))["token"]
+        self.request("POST", "/workout-sessions", 201, trainee, workout_date="2026-12-10", status="draft", exercises=[])
+        path = "/workout-sessions?trainee_id=" + str(person["id"])
+        self.request("GET", path, 403, trainer)
+        self.request("PUT", "/me/privacy", 200, trainee, recipient_id=coach["id"], category="workouts", allowed=True)
+        self.assertEqual(len(self.request("GET", path, 200, trainer)), 1)
+        self.request("PUT", "/me/privacy", 200, trainee, recipient_id=coach["id"], category="workouts", allowed=False)
+        self.request("GET", path, 403, trainer)
+        self.request("PUT", "/me/privacy", 404, trainee, recipient_id=99999, category="workouts", allowed=True)
+        self.request("GET", "/me/data-export", 200, trainee)
+
+    def test_historical_workouts_require_separate_consent_after_gym_change(self):
+        first = self.request("POST", "/gyms", 201, name="Owner A", gym_name="Gym A",
+                             **self.gym_location(), **self.account("a@example.com"))["token"]
+        coach_a = self.request("POST", "/members", 201, first, name="Coach A", role="trainer", **self.account("ca@example.com"))
+        person = self.request("POST", "/members", 201, first, name="Person", role="trainee",
+                              trainer_id=coach_a["id"], **self.account("person@example.com"))
+        trainee = self.request("POST", "/login", 200, **self.account("person@example.com"))["token"]
+        self.request("POST", "/workout-sessions", 201, trainee, workout_date="2026-12-10", status="draft")
+        self.request("POST", "/me/leave-gym", 200, trainee)
+        second = self.request("POST", "/gyms", 201, name="Owner B", gym_name="Gym B",
+                              **self.gym_location(), **self.account("b@example.com"))["token"]
+        coach_b = self.request("POST", "/members", 201, second, name="Coach B", role="trainer", **self.account("cb@example.com"))
+        invite = self.request("POST", "/members", 201, second, name="Person", role="trainee",
+                              trainer_id=coach_b["id"], **self.account("person@example.com"))
+        self.request("POST", f"/me/invitations/{invite['invitation_id']}", 200, trainee, accept=True)
+        trainer = self.request("POST", "/login", 200, **self.account("cb@example.com"))["token"]
+        self.request("PUT", "/me/privacy", 200, trainee, recipient_id=coach_b["id"], category="workouts", allowed=True)
+        path = f"/workout-sessions?trainee_id={person['id']}"
+        self.assertEqual(self.request("GET", path, 200, trainer), [])
+        self.request("PUT", "/me/privacy", 200, trainee, recipient_id=coach_b["id"], category="past_workouts", allowed=True)
+        self.assertEqual(len(self.request("GET", path, 200, trainer)), 1)
+
+    def test_membership_offer_requires_acceptance_and_rejects_changed_terms(self):
+        owner = self.request("POST", "/gyms", 201, name="Owner", gym_name="Gym",
+                             **self.gym_location(), **self.account("owner@example.com"))["token"]
+        person = self.request("POST", "/members", 201, owner, name="Person", role="trainee", **self.account("person@example.com"))
+        trainee = self.request("POST", "/login", 200, **self.account("person@example.com"))["token"]
+        plan = self.request("POST", "/memberships", 201, owner, name="Monthly", duration_days=30, price=50)
+        offer_path = f"/owner/members/{person['id']}/membership-offer"
+        offer = self.request("POST", offer_path, 201, owner, membership_id=plan["id"])
+        self.assertEqual(self.request("GET", "/me/membership", 200, trainee), [])
+        self.request("PUT", f"/memberships/{plan['id']}", 200, owner, name="Monthly", duration_days=30, price=60)
+        self.request("POST", f"/me/membership-offers/{offer['id']}", 409, trainee, accept=True)
+        offer = self.request("POST", offer_path, 201, owner, membership_id=plan["id"])
+        self.request("POST", f"/me/membership-offers/{offer['id']}", 200, trainee, accept=True)
+        self.request("POST", f"/me/membership-offers/{offer['id']}", 404, trainee, accept=True)
+        self.assertEqual(self.request("GET", "/me/membership", 200, trainee)[0]["price"], 60)
+        self.request("POST", "/me/membership/cancel", 200, trainee)

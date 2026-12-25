@@ -44,9 +44,31 @@ def seed(simple=False):
             return
         raise SystemExit("Partial demo data exists. No changes made. Use a fresh development database or inspect the existing demo records.")
 
-    with TestClient(app) as client:
+    from unittest.mock import patch
+    mailbox = {}
+    accounts = set()
+    with patch("backend.extended.deliver", side_effect=lambda email, subject, body: mailbox.__setitem__(email, body.split()[-1])), TestClient(app) as client:
         def call(method, path, token=None, expected=200, **body):
+            if method == "POST" and path in ("/gyms", "/register"):
+                email = body["email"]
+                role = "owner" if path == "/gyms" else body["role"]
+                gym = {k: body[k] for k in ("gym_name","latitude","longitude","address","city","state","postal_code") if k in body}
+                call("POST", "/auth/register/start", email=email, name=body["name"], role=role, gym=gym)
+                result = call("POST", "/auth/register/complete", token=mailbox[email], password=body["password"])
+                accounts.add(email)
+                return result
+            if method == "POST" and path == "/members":
+                email = body["email"]
+                invite = {k: body[k] for k in ("email","role","trainer_id","membership_id","form_ids") if k in body}
+                call("POST", "/members/invite", token, expected=201, **invite)
+                result = call("POST", "/auth/invitation/complete", token=mailbox[email],
+                              name=body["name"], password=body["password"])
+                accounts.add(email)
+                return result["user"]
             headers = {"Authorization": "Bearer " + token} if token else {}
+            if path in ("/auth/register/complete", "/auth/invitation/complete"):
+                body["token"] = token
+                headers = {}
             response = client.request(method, path, headers=headers, json=body or None)
             if response.status_code != expected:
                 raise RuntimeError(f"{method} {path}: {response.status_code} {response.text}")
@@ -170,11 +192,11 @@ def main():
     global ACCOUNTS, PASSWORD
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, help="Path to the local development SQLite database")
-    parser.add_argument("--simple", action="store_true", help="Use @gym.exm and gym12345 for local demo accounts")
+    parser.add_argument("--simple", action="store_true", help="Use @gym.exm and Gym12345Demo! for local demo accounts")
     args = parser.parse_args()
     if args.simple:
         ACCOUNTS = {key: email.split("@")[0] + "@gym.exm" for key, email in ACCOUNTS.items()}
-        PASSWORD = "gym12345"
+        PASSWORD = "Gym12345Demo!"
     path = Path(args.database).expanduser().resolve()
     os.environ["GYM_MATE_DB"] = str(path)
     seed(simple=args.simple)

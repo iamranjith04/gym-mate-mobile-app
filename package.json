@@ -1,11 +1,20 @@
 {
   "name": "gym-mate",
   "private": true,
-  "workspaces": ["mobile/trainer", "mobile/trainee"],
+  "workspaces": [
+    "mobile/trainer",
+    "mobile/trainee"
+  ],
   "scripts": {
     "trainer": "npm run start -w @gym-mate/trainer",
     "trainee": "npm run start -w @gym-mate/trainee",
     "build:trainer": "npm run export -w @gym-mate/trainer",
-    "build:trainee": "npm run export -w @gym-mate/trainee"
+    "build:trainee": "npm run export -w @gym-mate/trainee",
+    "postinstall": "node scripts/patch-metro.cjs"
+  },
+  "overrides": {
+    "image-size": "2.4.0",
+    "postcss": "8.5.35",
+    "tar": "8.2.1"
   }
 }

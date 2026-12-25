@@ -1,136 +1,167 @@
 # Gym Mate
 
-Gym Mate connects gym owners, trainers, and trainees through two Expo React Native apps and a FastAPI backend.
-
-Both mobile apps use a shared dark violet design with role-specific dashboards, fitness photography and bottom navigation. Use **More** to reach secondary tools and account settings. On the trainee dashboard, select a day in the weekly strip to view that day's scheduled plans.
+Gym Mate connects gym owners, trainers and trainees through two Expo apps and a FastAPI service.
 
 | Location | Purpose |
 | --- | --- |
-| `mobile/trainer/` | Gym registration, member management, and coaching |
-| `mobile/trainee/` | Daily workout and diet, completion, and progress logs |
-| `mobile/shared/` | Shared screens, components, and API client |
-| `backend/` | FastAPI service and SQLite storage |
-| `backend/tests/` | API workflow and role-access tests |
+| `backend/main.py` | API, SQLite migrations and existing gym workflows |
+| `backend/extended.py` | Verified accounts, invitations, privacy, reporting and customer tools |
+| `mobile/shared/GymMate.js` | Shared role-specific mobile UI |
+| `mobile/trainer/` | Owner and trainer app, Metro port 8081 |
+| `mobile/trainee/` | Trainee app, Metro port 8082 |
+| `backend/tests/` | API workflow and security regression tests |
 
-## Run locally
+## Local setup
 
-Use Python 3.9 or newer, Node.js 20.19 or newer, and npm. The mobile projects use [Expo SDK 54](https://docs.expo.dev/versions/v54.0.0/). Use a compatible Expo Go client or development build. Commands below use PowerShell and run from the repository root.
+Use Python 3.10 or newer, Node.js 20.19 or newer and npm.
 
-### API
+~~~sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements.txt
+npm install
+~~~
 
-```powershell
-python -m venv .venv
-.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
-.venv/Scripts/python.exe -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
-```
+Configure a local mailbox before starting the API. This directory contains live verification and reset codes. Keep it private and delete its contents when finished.
 
-FastAPI serves interactive documentation at [localhost:8000/docs](http://localhost:8000/docs). The service creates `gym-mate.sqlite3` in the working directory. Set `GYM_MATE_DB` before starting the API to use another database path.
+~~~sh
+export GYM_MATE_MAIL_DIR="$PWD/.local-mail"
+export GYM_MATE_DB="$PWD/gym-mate.sqlite3"
+.venv/bin/python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
+~~~
 
-### Security and production deployment
+On Windows, use `.venv\Scripts\python.exe`, set environment variables with `$env:NAME = 'value'`, and run npm with `npm.cmd` if needed.
 
-The API uses random bearer session tokens. Only their SHA-256 digests are stored in SQLite. Sessions expire after 24 hours or 12 hours of inactivity. Password changes and **Sign out all devices** revoke all sessions. Passwords use versioned scrypt hashes, and existing hashes are upgraded after successful login. The API rate-limits login and registration attempts using the SQLite database. Login limits are 10 attempts per account and 60 per IP within five minutes.
+Start each app in a separate terminal.
 
-Existing independent accounts must accept a gym invitation before an owner can associate them with a gym. Job approvals also require the applicant to accept the offer. Invitations expire after seven days. Owners can still create new accounts directly using the password entered in the form. Give new users a secure way to change that password immediately.
+~~~sh
+npm run trainer
+npm run trainee
+~~~
 
-Before exposing the API publicly
+Use a compatible Expo Go client or a development build. For physical devices, set `EXPO_PUBLIC_API_URL` to the API computer's LAN address before starting Expo. Android emulators default to `http://10.0.2.2:8000` and iOS simulators to `http://localhost:8000`. Release builds require HTTPS. Rebuild native development clients after adding native packages. Standalone Android maps require a restricted `GOOGLE_MAPS_API_KEY`.
 
-- Terminate TLS at a managed load balancer or reverse proxy. Keep Uvicorn on a private network and allow traffic only from the proxy. Configure trusted proxy addresses explicitly with Uvicorn's `--forwarded-allow-ips` so rate limits use the real client address. Never trust arbitrary forwarded headers.
-- Set `EXPO_PUBLIC_API_URL` to the HTTPS API address when building the mobile apps. Release builds reject HTTP API URLs. Local development can continue using HTTP.
-- Place `GYM_MATE_DB` on a private, encrypted persistent volume. Restrict the directory to the service account and protect backups with encryption and separate key management. New database files are created with mode 0600 where supported. Existing files and directories need their permissions checked separately. SQLite itself does not encrypt database contents.
-- Keep the database and backups out of web-served directories. Test restoration regularly. Never seed a production database.
-- Configure request-size limits, additional traffic controls, TLS security headers and monitoring at the proxy. Restrict access to API documentation if it is not intended to be public. Monitor the `security_events` table through restricted operational access and define a retention policy.
-- Run the service under a dedicated unprivileged account, patch dependencies regularly, and use a single host with a local SQLite file. Load-test the password hashing and rate limits before launch. Shared network filesystems and multiple hosts require a different deployment design.
-- Tokens currently live only in React memory. If persistent sign-in is added, use platform secure storage such as Expo SecureStore and clear it on logout. Do not store tokens in ordinary app storage or logs.
+## Account and invitation workflow
 
-The API cannot configure TLS, disk encryption, backup policies, or an external firewall on its own. These require deployment configuration. This project does not yet include MFA or verified email recovery.
+1. Register a gym owner, trainer or trainee account in the appropriate app.
+2. Open the newest `.eml` file in the local mailbox and paste its code into the app. Set a password of at least 12 characters.
+3. Owners invite members by email and select onboarding forms, a trainer and an optional membership. New members use the invitation code to create an account. Existing members sign in and review the invitation on Home.
+4. Members review privacy settings and complete assigned forms. Sharing starts disabled. Trainees can enable specific categories for their assigned trainer or share form answers with the owner.
+5. Forgot password sends a short-lived, single-use reset code. Reset revokes existing sessions.
 
-### Local demo data
+Existing databases are upgraded in place. Previously created accounts must use **Verify an existing account** on the sign-in screen and set a new password through their mailbox. Old sessions cannot access the API until verification. Back up the database before upgrading.
 
-For a development database only, run the following from the repository root before starting the API.
+Codes expire after 30 minutes. Invitations expire after seven days. The database stores token digests. Do not share codes or local mailbox files. With a job key configured, email is queued for the worker. Without a job key, development sends email directly. Recovery responses remain generic.
 
-```sh
+## Privacy and coaching
+
+The trainee controls sharing under **Privacy and sharing**. Workout and progress access is limited to the assigned trainer and requires a grant. Previous-gym or pre-gym records require an additional grant. Existing records without a recorded gym are treated as historical. Owners receive onboarding completion metadata unless the member explicitly shares form answers. Grants are revoked when a gym relationship ends or a trainer changes. Access and consent changes are recorded without health answers.
+
+Users can export their own data and submit a password-confirmed deletion request in Settings. Deletion requests can be cancelled during the grace period. The worker anonymizes non-owner accounts after the configured delay. Owner requests require operator review. Establish a retention and deletion process before launch, including backups and legally retained records.
+
+Owners can review membership activity, self-reported gym check-ins, renewals and trainer workload. Workout participation summaries require opt-in and at least five consenting participants. Membership changes and renewals are sent as offers for the trainee to accept. Requests and invitations preserve the quoted terms and reject changed terms. No payment is collected by the app.
+
+Trainers can use the exercise library, assign dated programs and message assigned trainees. The trainee app provides workout drafts, progress charts, membership history, coaching messages and updates. Optional reminders are local device notifications at 6 pm. Weight preferences use kilograms or pounds, while the API stores kilograms.
+
+## Production configuration
+
+Configure SMTP on the API host using `GYM_MATE_SMTP_HOST`, `GYM_MATE_SMTP_PORT` (default 587), `GYM_MATE_MAIL_FROM` and, when required, `GYM_MATE_SMTP_USER` and `GYM_MATE_SMTP_PASSWORD`. The client uses STARTTLS with certificate verification. Store credentials in a secret manager. Do not set `GYM_MATE_MAIL_DIR` in production.
+
+- Terminate HTTPS at a managed proxy, restrict direct API access and configure trusted forwarded IPs explicitly.
+- Keep SQLite on a private encrypted local volume with encrypted backups and tested restoration. Run under a dedicated unprivileged account. Use a different database deployment design for multiple hosts.
+- Restrict access to the database, security events, privacy audit and deletion requests. Define retention and incident response procedures.
+- Configure proxy request limits, monitoring and alerting. Restrict API documentation as appropriate.
+- Configure production `EXPO_PUBLIC_API_URL`, signing credentials and store builds. Test verification email delivery, local notifications, location permissions and secure storage on real devices.
+- Review applicable privacy and health-data obligations for the launch market. Validate the consent wording and retention policy before collecting real health information.
+
+The application does not configure infrastructure, email domain authentication, store signing, payment processing or account deletion operations for you.
+
+## Demo data
+
+For a fresh development database only, run the seed command before starting the API.
+
+~~~sh
 .venv/bin/python -m backend.seed_demo --database gym-mate.sqlite3
-```
+~~~
 
-The seed adds fictional accounts and records without replacing existing accounts. Repeating it when all demo accounts exist makes no changes. If a partial seed exists, inspect it before retrying. Never run the seed against a production database.
-
-For a second set of easy local test accounts, use `--simple`:
-
-```sh
-.venv/bin/python -m backend.seed_demo --simple --database gym-mate.sqlite3
-```
-
-These accounts use `gym12345` as their password. The main logins are `owner@gym.exm`, `trainer@gym.exm`, and `trainee@gym.exm`. Other demo roles use the same email prefixes listed below with `@gym.exm`.
-
-All demo accounts use `GymMateDemo!2026`.
-
-| Test role | Email |
-| --- | --- |
-| Gym owner | `owner@gymmate-demo.example` |
-| Assigned trainer | `trainer@gymmate-demo.example` |
-| Trainee with workout history | `trainee@gymmate-demo.example` |
-| Second trainee | `trainee2@gymmate-demo.example` |
-| Pending onboarding | `onboarding@gymmate-demo.example` |
-| Independent trainee with membership request | `applicant@gymmate-demo.example` |
-| Independent trainer with job application | `independent-trainer@gymmate-demo.example` |
-| Second gym owner | `second-owner@gymmate-demo.example` |
-| Second gym trainer | `second-trainer@gymmate-demo.example` |
-| Second gym trainee | `second-trainee@gymmate-demo.example` |
-| Former member | `departed@gymmate-demo.example` |
-
-Use the Trainer app for owners and trainers, and the Trainee app for trainees. Search near Bengaluru with a radius of at least 5 km to find the demo gyms. The first owner has pending requests, a job listing, onboarding forms, memberships and a departure notification. The first trainer has assigned trainees and a plan template.
-
-### Mobile apps
-
-```powershell
-npm.cmd install
-npm.cmd run trainer
-```
-
-Start the second app in another terminal.
-
-```powershell
-npm.cmd run trainee
-```
-
-The Trainer and Trainee Metro servers use ports 8081 and 8082. Press `a` in either terminal for a running Android emulator or scan the corresponding QR code from a compatible device. The default API URL is `http://10.0.2.2:8000` on Android and `http://localhost:8000` on iOS. On a physical device, connect it to the same network as the API computer and set the computer's LAN address in each Expo terminal before starting the app.
-
-```powershell
-$env:EXPO_PUBLIC_API_URL = 'http://192.168.1.10:8000'
-```
-
-Use the local HTTP setup with test data. Use an HTTPS API and a managed onboarding process before collecting real member data.
-
-## Try the workflow
-
-1. Open Gym Mate Trainer and register a gym. This creates the owner account.
-2. Trainers and trainees can create independent accounts from their corresponding apps. In the owner workspace, create optional onboarding forms and add members; existing unassociated accounts with the same role are attached instead of duplicated. Multiple forms can be assigned and ordered. A trainer assignment is optional.
-3. Gym members complete assigned onboarding forms in order, can move back and forward, and resume saved answers after signing in again. Independent accounts can use the app without gym onboarding.
-5. Sign in as the trainer. Open the assigned trainee, load a plan date, and save the workout, diet, or both.
-6. Sign in as the trainee in Gym Mate Trainee. The daily plan starts on the device's local date. Mark completed items and log weight or a progress note.
-7. In the Trainer app, refresh the trainee's history to see their completion and progress.
-
-Gyms store a searchable address and map point. Trainees can find gyms by radius, facilities, and membership price; trainers can find open gym jobs by radius. Gym discovery offers list and map views, address search, and current-location selection. Address lookup uses OpenStreetMap Nominatim and displays attribution. Searches are cached and rate-limited by the API to respect the [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/).
-
-Membership plans are managed by the gym and can be requested by trainees. Owners can edit or deactivate plans, members, onboarding forms, and gym details; archived and completed records and existing plan assignments are retained where needed for history. Archived onboarding forms can be restored for future members. Owners can publish trainer jobs and review job applications, membership requests, and gym departure notices. Trainers can manage private reusable templates and assigned schedules. Existing date-based prescribed workouts and diet plans remain supported.
-
-Trainees can log actual workout sessions separately from prescribed plans. Sessions support weighted, bodyweight, and duration exercises, with different values per set, draft saving, edits, soft deletion, and per-exercise analytics. Trainers can read workout history only for trainees currently assigned to them. Users can leave a gym from **My Gym**; accounts, workout history, assigned plan snapshots, and membership records remain, and gym owners receive an in-app notice. Leaving ends the active membership association without issuing a refund.
-
-The workout API uses `POST /workout-sessions`, `GET /workout-sessions`, `PUT /workout-sessions/{id}`, `DELETE /workout-sessions/{id}`, and `GET /workout-progress`. Trainees can create and modify only their own sessions. A trainer may read these endpoints with a `trainee_id` only while assigned to that trainee. `POST /me/leave-gym` ends a trainer or trainee association; owners read and mark departure notices through `/owner/notifications`.
-
-For standalone Android builds, provide a restricted Google Maps API key through `GOOGLE_MAPS_API_KEY`. The key is added to the client application and should be restricted to the Android package name and signing certificate. Expo Go uses its own maps configuration. iOS uses the platform map provider.
-
-## Database upgrade
-
-The API initializes new tables at startup and upgrades existing tables in place. Existing gym accounts, credentials, sessions, plans, progress, forms, memberships, advertisements, and applications are retained. Existing assigned forms are copied into the ordered onboarding table. Historical membership purchases keep a snapshot of their plan details and price. Workout sessions, exercises, and set performance are stored separately from prescribed daily plans; deleting a session archives it from analytics. Leaving a gym detaches account relationships and marks active enrollment snapshots ended without deleting payment history. Membership advertisements from earlier versions are no longer shown as listings; membership plans remain available through gym discovery. The database path remains controlled by `GYM_MATE_DB`.
+The seed uses a mocked local delivery step and fictional verified accounts with password `GymMateDemo!2026`. Use `--simple` for `@gym.exm` accounts with password `Gym12345Demo!`. Never seed production. Search near Bengaluru to discover the demo gyms.
 
 ## Checks
 
-```powershell
-.venv/Scripts/python.exe -m unittest discover -s backend/tests -v
-npm.cmd run build:trainer
-npm.cmd run build:trainee
+~~~sh
+.venv/bin/python -m unittest discover -s backend/tests -v
+npm run build:trainer
+npm run build:trainee
 git diff --check
-```
+~~~
 
-Unittest discovers `test_*.py` files under `backend/tests/`. The Expo build checks export Android and iOS JavaScript bundles. The repository currently has no separate lint command.
+The test client requires local socket-pair support. Expo exports JavaScript bundles for Android and iOS. Real-device testing and signed release builds remain separate checks.
+
+## Container deployment
+
+The Compose configuration runs one API, one background worker and an optional Caddy HTTPS proxy on a single host. SQLite uses the persistent `gym-data` volume. The API is bound to the host loopback address by default.
+
+For local testing with Docker Engine and Compose v2
+
+~~~sh
+python3 scripts/configure.py
+docker compose config --quiet
+docker compose up --build -d --wait
+docker compose ps
+~~~
+
+The configuration script creates a private `.env` with a random Fernet job key and refuses to overwrite an existing file. Development email is written to `/data/mail` inside the volume. To inspect filenames without exposing message contents
+
+~~~sh
+docker compose exec api ls /data/mail
+~~~
+
+Read the relevant message only on a trusted machine. Email codes and mailbox files are credentials. Remove development mail before using the volume for any other purpose.
+
+For a server deployment, edit `.env` or inject equivalent secrets through your deployment system.
+
+- Set `GYM_MATE_ENV=production`, clear `GYM_MATE_MAIL_DIR=` and set the SMTP host, sender and credentials. Production startup rejects a local mailbox or missing SMTP host.
+- Set `GYM_MATE_PUBLIC_URL` to the HTTPS API origin. Set `GYM_MATE_DOMAIN` to your public DNS name and point DNS at the server. Allow ports 80 and 443 for Caddy certificate issuance. Keep port 8000 private.
+- Use the HTTPS profile when Caddy is the public proxy. The default private network is `172.30.47.0/24` and Caddy uses `172.30.47.10`. If that subnet conflicts with your network, change both Compose addresses and `GYM_MATE_TRUSTED_PROXIES` together. For an external proxy, set its exact trusted address and configure HTTPS there.
+
+~~~sh
+docker compose --profile https up --build -d --wait
+docker compose ps
+docker compose logs --tail=100 api worker
+~~~
+
+Set `EXPO_PUBLIC_API_URL=https://your-domain.example` when building each mobile app. Configure `EXPO_PUBLIC_EAS_PROJECT_ID` for opt-in push updates and the appropriate native push credentials in EAS. Set `EXPO_ACCESS_TOKEN` on the server if Expo push security is enabled. Push requires a compatible native development or release build and real-device testing. Local reminders are separate. Restrict the Android maps key and configure store signing before release.
+
+### Data and operations
+
+- Mount the Docker volume on encrypted storage with restricted host access. The application encrypts queued job payloads and uses salted password hashes and token digests. SQLite health records themselves require encrypted underlying storage. Keep the job key stable across restarts and retain it securely with backups.
+- The API and worker share a local SQLite database. Run a single host and avoid network filesystems or multiple API hosts. A multi-host deployment needs a database migration and distributed job infrastructure.
+- Configure monitoring for readiness, disk space, worker restarts, failed jobs and owner deletion reviews. Inspect queue counts and retry a failed job after correcting the cause.
+
+~~~sh
+docker compose exec api python -m scripts.jobs_admin
+docker compose exec api python -m scripts.jobs_admin --retry JOB_ID
+~~~
+
+- Back up with a separate `GYM_MATE_BACKUP_KEY` supplied securely to the backup process. The backup script uses SQLite's online backup API and encrypts the snapshot. Restore to a new file, validate it, stop services and replace the database only after taking a current backup. Copy encrypted backups and keys to separate protected storage and regularly rehearse restoration.
+
+~~~sh
+python scripts/database_backup.py backup /path/to/gym-mate.sqlite3 /secure/path/snapshot.enc
+python scripts/database_backup.py restore /secure/path/snapshot.enc /secure/path/restored.sqlite3
+~~~
+
+- The worker processes non-owner deletion requests after `GYM_MATE_DELETION_GRACE_DAYS`. Owner requests move to `owner_review` for a documented operator decision. Establish procedures for legally retained financial records, audit records, backup expiration and owner/gym transfer before launch.
+- The mobile workout log keeps failed drafts in device secure storage by account and date. Restore the local draft from the workout screen and save after reconnecting. Conflicting server revisions return an error and require review. Remove local copies from the same screen when no longer needed.
+
+### Mobile dependency maintenance
+
+The workspace uses patched `tar`, `postcss` and `image-size` versions. The npm postinstall script adapts Metro's image loader to the newer image-size API. Revisit this adapter when upgrading Expo or Metro. Run `npm ci`, both exports and `npm audit` after dependency changes. Remaining moderate advisories should be tracked with Expo upgrades.
+
+### Gym photo storage
+
+Owners can upload gym photos from **My gym**, publish them by saving the profile, and delete uploaded photos. The API validates images, strips metadata and serves resized JPEGs. Uploaded photos are public to anyone with their URL. Do not upload health records or private documents.
+
+- Local storage is the default. Compose writes photos under `/data/media` in the persistent volume. Back up this directory alongside the database.
+- For S3-compatible storage, set `GYM_MATE_STORAGE=s3`, `GYM_MATE_S3_BUCKET` and optionally `GYM_MATE_S3_REGION` and `GYM_MATE_S3_ENDPOINT`. Grant the service access to get, put and delete objects in a private bucket. Prefer an IAM role or inject credentials securely.
+- The default S3 server-side encryption header is `AES256`. Set `GYM_MATE_S3_SSE=` only if the provider uses its own bucket encryption policy and does not support that header.
+- Set `GYM_MATE_PUBLIC_URL=https://your-domain.example` to the externally reachable API origin in production. Keep the bucket private because the API serves the images.
+- Changing storage mode does not migrate existing objects. Copy the existing keys to the new backend before switching. Configure proxy body limits to accept the 5 MB image upload encoded as JSON, and rate-limit public media requests.
