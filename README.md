@@ -26,6 +26,42 @@ python -m venv .venv
 
 FastAPI serves interactive documentation at [localhost:8000/docs](http://localhost:8000/docs). The service creates `gym-mate.sqlite3` in the working directory. Set `GYM_MATE_DB` before starting the API to use another database path.
 
+### Local demo data
+
+For a development database only, run the following from the repository root before starting the API.
+
+```sh
+.venv/bin/python -m backend.seed_demo --database gym-mate.sqlite3
+```
+
+The seed adds fictional accounts and records without replacing existing accounts. Repeating it when all demo accounts exist makes no changes. If a partial seed exists, inspect it before retrying. Never run the seed against a production database.
+
+For a second set of easy local test accounts, use `--simple`:
+
+```sh
+.venv/bin/python -m backend.seed_demo --simple --database gym-mate.sqlite3
+```
+
+These accounts use `gym12345` as their password. The main logins are `owner@gym.exm`, `trainer@gym.exm`, and `trainee@gym.exm`. Other demo roles use the same email prefixes listed below with `@gym.exm`.
+
+All demo accounts use `GymMateDemo!2026`.
+
+| Test role | Email |
+| --- | --- |
+| Gym owner | `owner@gymmate-demo.example` |
+| Assigned trainer | `trainer@gymmate-demo.example` |
+| Trainee with workout history | `trainee@gymmate-demo.example` |
+| Second trainee | `trainee2@gymmate-demo.example` |
+| Pending onboarding | `onboarding@gymmate-demo.example` |
+| Independent trainee with membership request | `applicant@gymmate-demo.example` |
+| Independent trainer with job application | `independent-trainer@gymmate-demo.example` |
+| Second gym owner | `second-owner@gymmate-demo.example` |
+| Second gym trainer | `second-trainer@gymmate-demo.example` |
+| Second gym trainee | `second-trainee@gymmate-demo.example` |
+| Former member | `departed@gymmate-demo.example` |
+
+Use the Trainer app for owners and trainers, and the Trainee app for trainees. Search near Bengaluru with a radius of at least 5 km to find the demo gyms. The first owner has pending requests, a job listing, onboarding forms, memberships and a departure notification. The first trainer has assigned trainees and a plan template.
+
 ### Mobile apps
 
 ```powershell

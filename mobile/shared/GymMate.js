@@ -196,19 +196,31 @@ function localDay() {
     .map(part => String(part).padStart(2, '0')).join('-');
 }
 
-function Field({ label, value, onChangeText, multiline, ...props }) {
+function Field({ label, value, onChangeText, multiline, secureTextEntry=false, ...props }) {
+  const [visible,setVisible]=useState(false);
+  const input=<TextInput
+    {...props}
+    accessibilityLabel={label}
+    value={value}
+    onChangeText={onChangeText}
+    multiline={multiline}
+    secureTextEntry={secureTextEntry&&!visible}
+    autoCapitalize={secureTextEntry?'none':props.autoCapitalize}
+    autoCorrect={secureTextEntry?false:props.autoCorrect}
+    placeholderTextColor={palette.muted}
+    style={[styles.input,multiline&&styles.multiline,secureTextEntry&&styles.passwordInput]}
+  />;
   return (
     <View style={styles.field}>
       <Text style={styles.label}>{label}</Text>
-      <TextInput
-        {...props}
-        accessibilityLabel={label}
-        value={value}
-        onChangeText={onChangeText}
-        multiline={multiline}
-        placeholderTextColor={palette.muted}
-        style={[styles.input, multiline && styles.multiline]}
-      />
+      {secureTextEntry?<View style={styles.passwordRow}>
+        {input}
+        <Pressable accessibilityRole="button" accessibilityLabel={visible?'Hide password':'Show password'}
+          accessibilityState={{selected:visible}} onPress={()=>setVisible(current=>!current)} style={styles.passwordToggle}>
+          <View style={styles.eyeShape}><View style={styles.eyePupil} />{!visible&&<View style={styles.eyeSlash} />}</View>
+          <Text style={styles.passwordToggleText}>{visible?'Hide':'Show'}</Text>
+        </Pressable>
+      </View>:input}
     </View>
   );
 }
@@ -1372,6 +1384,13 @@ const styles = StyleSheet.create({
   body: { color: palette.muted, fontSize: 16, lineHeight: 23 },
   input: { borderWidth: 1, borderColor: palette.line, backgroundColor: palette.background, color: palette.text,
     borderRadius: 10, minHeight: 48, paddingHorizontal: 12, paddingVertical: 10, fontSize: 16 },
+  passwordRow: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: palette.line, backgroundColor: palette.background, borderRadius: 10 },
+  passwordInput: { flex: 1, borderWidth: 0, backgroundColor: 'transparent' },
+  passwordToggle: { minWidth: 62, minHeight: 46, alignItems: 'center', justifyContent: 'center', gap: 2, paddingHorizontal: 8 },
+  passwordToggleText: { color: palette.accent, fontSize: 11, fontWeight: '700' },
+  eyeShape: { width: 23, height: 14, borderWidth: 1.5, borderColor: palette.accent, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  eyePupil: { width: 5, height: 5, borderRadius: 3, backgroundColor: palette.accent },
+  eyeSlash: { position: 'absolute', width: 25, height: 1.5, backgroundColor: palette.accent, transform: [{rotate:'-35deg'}] },
   multiline: { minHeight: 94, textAlignVertical: 'top' },
   map: { width: '100%', height: 250, borderRadius: 14, overflow: 'hidden' },
   compactCard: { minHeight: 82, flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, borderRadius: 14, padding: 12 },
