@@ -1,0 +1,64 @@
+/* Color themes apply to the phone preview. Photography retains its natural colors. */
+body {
+  --accent: #d5fa86;
+  --ink: #19251a;
+  --screen: #111c18;
+  --surface: #1d2a23;
+  --border: #344438;
+  --muted: #a9b9ab;
+  --text: #f3f5ed;
+  --soft: #314639;
+  --nav: #18251e;
+  --selected: #354735;
+  --stage: #b8c2ac;
+}
+body[data-theme="ocean"] {
+  --accent: #78b5ff; --ink: #102237; --screen: #101925; --surface: #192635;
+  --border: #33465c; --muted: #a9bcd1; --text: #edf4ff; --soft: #263d58;
+  --nav: #152231; --selected: #243c59; --stage: #a8bed4;
+}
+body[data-theme="ember"] {
+  --accent: #ff7982; --ink: #35151b; --screen: #211519; --surface: #302026;
+  --border: #53343c; --muted: #cfafb5; --text: #fff0f1; --soft: #4c2933;
+  --nav: #291b21; --selected: #502b35; --stage: #d1aeb2;
+}
+body[data-theme="violet"] {
+  --accent: #c4a0ff; --ink: #241638; --screen: #191525; --surface: #262036;
+  --border: #46385d; --muted: #bdb1d0; --text: #f6f0ff; --soft: #392a52;
+  --nav: #211b30; --selected: #3b2c57; --stage: #bdb0d4;
+}
+.theme-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.theme-choice {display:flex;align-items:center;gap:9px;padding:10px 11px;border:1px solid #b8bcb1;border-radius:12px;background:#f3f1ea;color:#28352d;font-size:13px;font-weight:700;text-align:left}
+.theme-choice.chosen {border-color:#263c30;box-shadow:0 0 0 1px #263c30;background:white}
+.theme-dot {width:23px;height:23px;flex:none;border-radius:50%;background:var(--swatch);border:1px solid #0002}
+.phone {background:var(--screen);color:var(--text)}
+.stage {background:radial-gradient(ellipse at 48% 32%,color-mix(in srgb,var(--stage),white 24%),var(--stage) 65%,color-mix(in srgb,var(--stage),black 10%))}
+.phone .status,.phone .day strong,.phone .copy b,.phone .chart i {color:var(--text)}
+.phone .sub,.phone .over,.phone .tagline,.phone .day,.phone .arrow {color:var(--muted)}
+.phone .week,.phone .item,.phone .panel,.phone .metric {background:var(--surface);border-color:var(--border)}
+.phone .nav {background:var(--nav);border-color:var(--border)}
+.phone .nav button {color:var(--muted)}
+.phone .nav button.active,.phone .smallLink,.phone .back,.phone .metric strong {color:var(--accent)}
+.phone .nav button.active span,.phone .pill {background:var(--selected);color:var(--accent)}
+.phone .miniMark,.phone .action,.phone .day.now strong,.phone .progress i,.phone .chart i:last-child {background:var(--accent);color:var(--ink)}
+.phone .miniMark {color:var(--ink)}
+.phone .avatar,.phone .ico {background:var(--soft);color:var(--accent);border-color:var(--border)}
+.phone .day.done:after {background:var(--accent)}
+.phone .input {background:var(--screen);color:var(--muted);border-color:var(--border)}
+.phone .progress {background:var(--border)}
+.phone .homebar {background:var(--text)}
+.phone .photo-hero {position:relative;isolation:isolate;min-height:177px;background:#17201d center center/cover no-repeat;color:#fff}
+.phone .workout-hero {background-image:url('assets/workout.webp');background-position:65% center}
+.phone .gym-hero {background-image:url('assets/gym.webp');background-position:65% center}
+.photo-hero:before {content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,rgba(8,13,13,.94),rgba(8,13,13,.58) 45%,rgba(8,13,13,.03) 100%)}
+.phone .photo-hero .over {color:var(--accent)}
+.phone .photo-hero .sub {color:#f1f3f4}
+.phone .photo-hero h2 {text-shadow:0 1px 8px #0009}
+.phone .photo-hero button {background:var(--accent);color:var(--ink)}
+.coach-photo,.photo-strip {position:relative;overflow:hidden;border-radius:16px;margin:14px 0 10px;height:112px;background:var(--surface)}
+.coach-photo img,.photo-strip img {width:100%;height:100%;object-fit:cover;display:block}
+.coach-photo span,.photo-strip span {position:absolute;bottom:0;left:0;right:0;padding:18px 11px 9px;color:white;font-size:12px;font-weight:750;background:linear-gradient(transparent,#101518c9)}
+.photo-strip {height:96px}
+@media (min-width: 741px) {
+  .layout > section {position:sticky;top:16px;align-self:start}
+}
