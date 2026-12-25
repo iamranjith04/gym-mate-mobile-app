@@ -8,9 +8,187 @@ import MapView, { Callout, Marker } from 'react-native-maps';
 import * as Location from 'expo-location';
 
 const palette = {
-  background: '#101613', surface: '#1B251F', line: '#36473B',
-  text: '#F5F8F3', muted: '#B4C5B8', accent: '#C5F47B', error: '#FFB1A8',
+  background: '#191525', surface: '#262036', line: '#46385D',
+  text: '#F6F0FF', muted: '#BDB1D0', accent: '#C4A0FF', error: '#FFB1A8',
 };
+
+const photos = {
+  workout: require('./assets/workout.jpg'),
+  equipment: require('./assets/equipment.jpg'),
+  gym: require('./assets/gym.jpg'),
+};
+
+function PhotoBanner({ photo, eyebrow, title, subtitle, action, onPress }) {
+  return <View style={styles.photoBanner}>
+    <Image source={photos[photo]} style={styles.bannerImage} resizeMode="cover" accessibilityElementsHidden importantForAccessibility="no" />
+    <View style={styles.bannerShade} />
+    <View style={styles.bannerContent}>
+      <Text style={styles.bannerEyebrow}>{eyebrow}</Text>
+      <Text accessibilityRole="header" style={styles.bannerTitle}>{title}</Text>
+      {!!subtitle && <Text style={styles.bannerSubtitle}>{subtitle}</Text>}
+      {!!action && <Pressable accessibilityRole="button" onPress={onPress} style={({pressed})=>[styles.bannerButton,pressed&&styles.dim]}>
+        <Text style={styles.buttonText}>{action}  →</Text>
+      </Pressable>}
+    </View>
+  </View>;
+}
+
+function DashboardIntro({ eyebrow, title, subtitle }) {
+  return <View style={styles.dashboardIntro}>
+    <Text style={styles.eyebrow}>{eyebrow}</Text>
+    <Text accessibilityRole="header" style={styles.greeting}>{title}</Text>
+    <Text style={styles.body}>{subtitle}</Text>
+  </View>;
+}
+
+function QuickLink({ symbol, title, subtitle, onPress }) {
+  return <Pressable accessibilityRole="button" onPress={onPress} style={({pressed})=>[styles.quickLink,pressed&&styles.dim]}>
+    <View style={styles.quickIcon}><Text style={styles.quickSymbol}>{symbol}</Text></View>
+    <View style={styles.resultCopy}><Text style={styles.label}>{title}</Text><Text style={styles.smallBody}>{subtitle}</Text></View>
+    <Text style={styles.chevron}>›</Text>
+  </Pressable>;
+}
+
+function SummaryTile({ value, label }) {
+  return <View style={styles.summaryTile}><Text style={styles.eyebrow}>{label}</Text><Text style={styles.summaryValue}>{value}</Text></View>;
+}
+
+function WeekStrip({ selected, onSelect }) {
+  const monday=new Date();
+  monday.setHours(12,0,0,0);
+  monday.setDate(monday.getDate()-(monday.getDay()+6)%7);
+  const days=Array.from({length:7},(_,index)=>{
+    const date=new Date(monday);
+    date.setDate(monday.getDate()+index);
+    const key=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
+    return {date,key};
+  });
+  return <View style={styles.weekStrip}>
+    {days.map(({date,key})=><Pressable key={key} accessibilityRole="button"
+      accessibilityLabel={date.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric'})}
+      accessibilityState={{selected:selected===key}} onPress={()=>onSelect(key)} style={styles.weekDay}>
+      <Text style={styles.weekLabel}>{date.toLocaleDateString(undefined,{weekday:'short'})}</Text>
+      <View style={[styles.weekNumber,selected===key&&styles.weekNumberActive]}>
+        <Text style={[styles.weekNumberText,selected===key&&styles.weekNumberTextActive]}>{date.getDate()}</Text>
+      </View>
+    </Pressable>)}
+  </View>;
+}
+
+function scheduledDefinition(schedule, day) {
+  const date=new Date(`${day}T12:00:00`);
+  const weekday=date.toLocaleDateString('en-US',{weekday:'long'});
+  const dayOfWeek=date.getDay();
+  const numbered=Object.keys(schedule||{}).filter(key=>/^Day\s+\d+$/i.test(key))
+    .sort((a,b)=>Number(a.match(/\d+/)[0])-Number(b.match(/\d+/)[0]));
+  const cycleIndex=numbered.length?((dayOfWeek+6)%7)%numbered.length:0;
+  return schedule?.[weekday]||schedule?.[day]||(numbered.length?schedule[numbered[cycleIndex]]:null)||schedule?.[String(dayOfWeek)];
+}
+
+function AssignedDaySummary({ plans, day, onNavigate }) {
+  const entries=(plans||[]).map(plan=>({plan,definition:scheduledDefinition(plan.schedule,day)})).filter(item=>item.definition);
+  const list=value=>Array.isArray(value)?value:value?[value]:[];
+  if (!entries.length) return null;
+  return <Card title="Scheduled training">
+    {entries.map(({plan,definition})=><View key={plan.id} style={styles.record}>
+      <Text style={styles.label}>{plan.name}</Text>
+      {definition.rest_day?<Text style={styles.body}>Rest day</Text>:<>
+        {!!list(definition.workout).length&&<Text style={styles.body}>Workout · {list(definition.workout).map(item=>typeof item==='string'?item:item?.exercise||item?.name).filter(Boolean).join(' · ')}</Text>}
+        {!!list(definition.diet).length&&<Text style={styles.body}>Meals · {list(definition.diet).map(item=>typeof item==='string'?item:item?.meal||item?.type).filter(Boolean).join(' · ')}</Text>}
+      </>}
+    </View>)}
+    <Button label="View assigned plans" secondary onPress={()=>onNavigate('assigned')} />
+  </Card>;
+}
+
+function WorkspaceHome({ user, request, onNavigate }) {
+  const [data,setData]=useState(null);
+  const [selectedDay,setSelectedDay]=useState(localDay);
+  const action=useAction();
+  const owner=user.role==='owner', trainee=user.role==='trainee';
+  async function load() {
+    if (trainee) {
+      const [plan,assigned]=await Promise.all([
+        request(`/trainees/${user.id}/plans/${localDay()}`),
+        request(`/trainees/${user.id}/assigned-plans`),
+      ]);
+      setData({plan,assigned});
+    } else if (owner) {
+      const [members,jobs,requests,notifications]=await Promise.all([
+        request('/members'),request('/owner/applications'),request('/owner/membership-requests'),request('/owner/notifications'),
+      ]);
+      setData({members,pending:[...jobs,...requests].filter(item=>item.status==='pending').length,unread:notifications.filter(item=>!item.read).length});
+    } else {
+      const [members,templates]=await Promise.all([request('/members'),request('/templates')]);
+      setData({members,templates});
+    }
+  }
+  useEffect(()=>{action.run(load);},[request,user.id,user.role]);
+  const date=new Date().toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'});
+  const firstName=user.name?.trim().split(/\s+/)[0]||'there';
+  const hasScheduledWorkout=trainee&&data?.assigned?.some(plan=>{
+    const definition=scheduledDefinition(plan.schedule,localDay());
+    return !definition?.rest_day&&!!definition?.workout?.length;
+  });
+  if (trainee) return <>
+    <DashboardIntro eyebrow={date} title={`Hi, ${firstName}.`} subtitle="Your training day at a glance." />
+    <PhotoBanner photo="workout" eyebrow="Training" title={data?.plan?.workout||hasScheduledWorkout?'Today’s workout':'Workout log'}
+      subtitle={data?.plan?.workout_done?'Marked complete':data?.plan?.workout||hasScheduledWorkout?'Your daily plan is ready':'Record your training session'}
+      action="Open workout log" onPress={()=>onNavigate('workouts')} />
+    <Notice {...action} />
+    <Text accessibilityRole="header" style={styles.sectionTitle}>This week</Text>
+    <WeekStrip selected={selectedDay} onSelect={setSelectedDay} />
+    <AssignedDaySummary plans={data?.assigned} day={selectedDay} onNavigate={onNavigate} />
+    <DailyPlan key={selectedDay} request={request} traineeId={user.id} compact initialDate={selectedDay} />
+    <Text accessibilityRole="header" style={styles.sectionTitle}>Your training</Text>
+    <QuickLink symbol="▤" title="Workout and diet plans" subtitle={data?.assigned?.length?`${data.assigned.length} assigned plan(s)`:'View your assigned schedules'} onPress={()=>onNavigate('assigned')} />
+    <QuickLink symbol="↗" title="Workout progress" subtitle="Review your training history" onPress={()=>onNavigate('workout-progress')} />
+    <QuickLink symbol="⌖" title="Find gyms" subtitle="Explore nearby memberships" onPress={()=>onNavigate('gyms')} />
+  </>;
+  if (owner) return <>
+    <DashboardIntro eyebrow="Owner workspace" title="Gym dashboard" subtitle="Manage your people and gym activity." />
+    <View style={styles.summaryRow}>
+      <SummaryTile label="Trainers" value={data?data.members.filter(m=>m.role==='trainer').length:'—'} />
+      <SummaryTile label="Trainees" value={data?data.members.filter(m=>m.role==='trainee').length:'—'} />
+    </View>
+    <PhotoBanner photo="gym" eyebrow="Gym management" title="Your gym"
+      subtitle={data?`${data.pending} pending requests`:'Review gym activity'} action="Review requests" onPress={()=>onNavigate('requests')} />
+    <Notice {...action} />
+    <Text accessibilityRole="header" style={styles.sectionTitle}>Manage your gym</Text>
+    <QuickLink symbol="◎" title="Members" subtitle="Trainers, trainees and profiles" onPress={()=>onNavigate('members-hub')} />
+    <QuickLink symbol="▤" title="Forms" subtitle="Manage onboarding forms" onPress={()=>onNavigate('forms')} />
+    <QuickLink symbol="◈" title="Memberships" subtitle="Plans and pricing" onPress={()=>onNavigate('memberships')} />
+    <QuickLink symbol="◷" title="Notifications" subtitle={data?`${data.unread} unread updates`:'Gym updates'} onPress={()=>onNavigate('notifications')} />
+    {!!action.error&&<Button label="Retry dashboard" secondary onPress={()=>action.run(load)} />}
+  </>;
+  return <>
+    <DashboardIntro eyebrow="Trainer workspace" title={`Hi, ${firstName}.`} subtitle="Your coaching overview." />
+    <PhotoBanner photo="equipment" eyebrow="Coaching" title="Your trainees"
+      subtitle={data?`${data.members.length} assigned trainee(s)`:'Manage assigned trainees'} action="View trainees" onPress={()=>onNavigate('trainees')} />
+    <View style={styles.summaryRow}>
+      <SummaryTile label="Trainees" value={data?data.members.length:'—'} />
+      <SummaryTile label="Templates" value={data?data.templates.length:'—'} />
+    </View>
+    <Notice {...action} />
+    <Text accessibilityRole="header" style={styles.sectionTitle}>Coaching tools</Text>
+    <QuickLink symbol="▤" title="Plan templates" subtitle="Create reusable training schedules" onPress={()=>onNavigate('templates')} />
+    <QuickLink symbol="⌖" title="Find jobs" subtitle="Explore trainer openings" onPress={()=>onNavigate('jobs')} />
+    <QuickLink symbol="◎" title="My applications" subtitle="Track submitted applications" onPress={()=>onNavigate('applications')} />
+  </>;
+}
+
+function BottomNavigation({ items, active, onSelect, onMore }) {
+  const icons={home:'◷',workouts:'▤','workout-progress':'↗',gyms:'⌖',trainees:'◎',templates:'▤',jobs:'⌖','members-hub':'◎',requests:'▤',gym:'⌂'};
+  return <View style={styles.bottomNav}>
+    {items.map(([key,label])=><Pressable key={key} accessibilityRole="tab" accessibilityState={{selected:active===key}} onPress={()=>onSelect(key)} style={styles.bottomItem}>
+      <View style={[styles.bottomIcon,active===key&&styles.bottomIconActive]}><Text style={[styles.bottomSymbol,active===key&&styles.bottomActiveText]}>{icons[key]||'◉'}</Text></View>
+      <Text numberOfLines={1} style={[styles.bottomLabel,active===key&&styles.bottomActiveText]}>{label}</Text>
+    </Pressable>)}
+    <Pressable accessibilityRole="button" accessibilityLabel="More navigation options" onPress={onMore} style={styles.bottomItem}>
+      <View style={styles.bottomIcon}><Text style={styles.bottomSymbol}>•••</Text></View><Text style={styles.bottomLabel}>More</Text>
+    </Pressable>
+  </View>;
+}
 
 function localDay() {
   const now = new Date();
@@ -565,12 +743,13 @@ function FirstLoginForm({ request, session, onComplete }) {
   </Card>;
 }
 
-function DailyPlan({ request, traineeId, trainer }) {
-  const [dayInput, setDayInput] = useState(localDay);
+function DailyPlan({ request, traineeId, trainer, compact=false, initialDate=localDay() }) {
+  const [dayInput, setDayInput] = useState(initialDate);
   const [day, setDay] = useState(null);
   const [plan, setPlan] = useState(null);
   const [workout, setWorkout] = useState('');
   const [diet, setDiet] = useState('');
+  const [showDate,setShowDate]=useState(!compact);
   const action = useAction();
   const path = value => '/trainees/' + traineeId + '/plans/' + value;
 
@@ -583,7 +762,7 @@ function DailyPlan({ request, traineeId, trainer }) {
     setDay(value);
   }
 
-  useEffect(() => { action.run(() => load(localDay())); }, [request, traineeId]);
+  useEffect(() => { action.run(() => load(initialDate)); }, [request, traineeId, initialDate]);
 
   function toggle(key) {
     action.run(async () => {
@@ -594,12 +773,14 @@ function DailyPlan({ request, traineeId, trainer }) {
     }, 'Completion updated.');
   }
 
+  if (compact && day && !plan && !action.busy && !action.error) return null;
   return (
     <Card title={trainer ? 'Workout and diet planner' : 'Daily plan'}>
-      <Field label="Plan date (YYYY-MM-DD)" value={dayInput} onChangeText={setDayInput}
+      {compact&&!showDate&&<Button label="Choose another date" secondary onPress={()=>setShowDate(true)} />}
+      {showDate&&<><Field label="Plan date (YYYY-MM-DD)" value={dayInput} onChangeText={setDayInput}
         autoCapitalize="none" placeholder={localDay()} />
       <Button label="Load date" secondary disabled={action.busy}
-        onPress={() => action.run(() => load(dayInput.trim()))} />
+        onPress={() => action.run(() => load(dayInput.trim()))} /></>}
       <Notice {...action} />
       {day && <Text style={styles.label}>{day === localDay() ? 'Today · ' + day : day}</Text>}
       {day && trainer && (
@@ -704,12 +885,9 @@ function WorkoutTracker({request,traineeId,readOnly=false}) {
     const existing=history.find(item=>item.workout_date===day);
     if(existing){setSessionId(existing.id);setSession(fromSaved(existing));return;}
     setSessionId(null);
-    const selected=new Date(`${day}T12:00:00`);const weekday=selected.toLocaleDateString('en-US',{weekday:'long'});const dayOfWeek=selected.getDay();
     const planned=[];
     for(const plan of assigned){
-      const schedule=plan.schedule||{};const numbered=Object.keys(schedule).filter(key=>/^Day\s+\d+$/i.test(key)).sort((a,b)=>Number(a.match(/\d+/)[0])-Number(b.match(/\d+/)[0]));
-      const cycleIndex=numbered.length?((dayOfWeek+6)%7)%numbered.length:0;
-      const definition=schedule[weekday]||schedule[day]||(numbered.length?schedule[numbered[cycleIndex]]:null)||schedule[String(dayOfWeek)];
+      const definition=scheduledDefinition(plan.schedule,day);
       const entries=Array.isArray(definition?.workout)?definition.workout:definition?.workout?[definition.workout]:[];
       for(const entry of entries){const name=typeof entry==='string'?entry:entry.exercise||entry.name||'';if(name)planned.push({name,type:entry.kind||'weighted',count:Number(entry.sets)||3,reps:Number(entry.reps)||10,weight:entry.weight??null,duration:entry.duration??null});}
     }
@@ -801,6 +979,7 @@ function Discovery({ request, type }) {
   const sorted=[...items].sort((a,b)=>sort==='name'?String(a.gym_name||a.name||a.title).localeCompare(String(b.gym_name||b.name||b.title)):sort==='price'?(a.starting_price??Infinity)-(b.starting_price??Infinity):a.distance_m-b.distance_m);
   const title=type==='job'?'Trainer jobs':'Gyms near you';
   if(screen==='config')return <>
+    <PhotoBanner photo={type==='job'?'equipment':'gym'} eyebrow="Discover" title={title} subtitle="Choose a location to explore nearby." />
     <Card title="Choose an area"><LocationPicker value={location} onChange={setLocation} request={request} label="Address, area, or city"/>
       <Text style={styles.label}>Search radius</Text><View style={styles.row}>{[[100,'100 m'],[500,'500 m'],[1000,'1 km'],[2000,'2 km'],[5000,'5 km'],[10000,'10 km']].map(([value,label])=><Button key={value} label={label} secondary={Number(radius)!==value||custom} onPress={()=>{setRadius(String(value));setCustom(false);}}/>)}
         <Button label="Custom" secondary={!custom} onPress={()=>setCustom(true)}/></View>
@@ -996,7 +1175,6 @@ function OwnerRequests({ request }) {
 
 export function GymMate({ variant, apiUrl }) {
   const [session, setSession] = useState(null);
-  const [tab, setTab] = useState('plan');
   const [page, setPage] = useState('home');
   const [menuOpen, setMenuOpen] = useState(false);
   const signOut = useAction();
@@ -1026,68 +1204,118 @@ export function GymMate({ variant, apiUrl }) {
     return result;
   }, [base, token]);
 
-  const ownerPages=[['home','Dashboard'],['gym','My gym'],['trainers','Trainers'],['trainees','Trainees'],['profiles','Add member'],['forms','Forms'],['memberships','Memberships'],['ads','Jobs'],['requests','Requests'],['notifications','Notifications']];
-  const trainerPages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainees','My trainees'],['plans','Workout and diet management']]:[]),['templates','Training plan templates'],['jobs','Find jobs'],['applications','My applications'],['settings','Settings']];
-  const traineePages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainer','My trainer'],['assigned','My workout and diet plans']]:[]),['gyms','Find gyms'],['applications','Membership requests'],['workouts','Workout log'],['workout-progress','Workout progress'],['settings','Settings']];
-  const navigation=session?.user.role==='owner'?ownerPages:session?.user.role==='trainer'?trainerPages:traineePages;
-  const pageTitle=page==='home'?(session?.user.role==='owner'?'Dashboard':session?.user.role==='trainee'?(tab==='progress'?'Progress':'Today'):'My trainees'):
-    (navigation?.find(item=>item[0]===page)?.[1]||page);
-  async function doSignOut(){await signOut.run(async()=>{await request('/logout','POST');setSession(null);setTab('plan');setPage('home');setMenuOpen(false);});}
+  const scrollRef=React.useRef(null);
+  const ownerPages=[['home','Dashboard'],['members-hub','Members'],['requests','Requests'],['gym','My gym'],['trainers','Trainers'],['trainees','Trainees'],['profiles','Add member'],['forms','Forms'],['memberships','Memberships'],['ads','Jobs'],['notifications','Notifications'],['profile','My profile']];
+  const trainerPages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainees','My trainees'],['plans','Workout and diet management']]:[]),['templates','Plan templates'],['jobs','Find jobs'],['applications','My applications'],['settings','Settings']];
+  const traineePages=[['home','Today'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainer','My trainer'],['assigned','My workout and diet plans']]:[]),['gyms','Find gyms'],['applications','Membership requests'],['workouts','Workout log'],['workout-progress','Workout progress'],['history','Daily progress'],['settings','Settings']];
+  const role=session?.user.role;
+  const navigation=role==='owner'?ownerPages:role==='trainer'?trainerPages:traineePages;
+  const primary=role==='owner'?[['home','Dashboard'],['members-hub','Members'],['requests','Requests'],['gym','My gym']]
+    :role==='trainer'?[['home','Home'],...(session?.user.gym_id?[['trainees','Trainees']]:[]),['templates','Plans'],['jobs','Jobs']]
+    :[['home','Today'],['workouts','Workout'],['workout-progress','Progress'],['gyms','Find gyms']];
+  const pageTitle=navigation.find(item=>item[0]===page)?.[1]||'Gym Mate';
+  function navigate(key){
+    setPage(key);setMenuOpen(false);
+    scrollRef.current?.scrollTo({y:0,animated:false});
+  }
+  async function doSignOut(){await signOut.run(async()=>{await request('/logout','POST');setSession(null);setPage('home');setMenuOpen(false);});}
 
-  return (
-    <SafeAreaProvider>
-      <SafeAreaView style={styles.screen}>
-        <StatusBar barStyle="light-content" />
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-          {(!session||session.user.form_complete===false)&&<View style={styles.brand}>
-            <Text style={styles.product}>Gym Mate</Text>
-            <Text style={styles.subtitle}>{variant === 'trainer' ? 'Trainer workspace' : 'Trainee app'}</Text>
-          </View>}
-          {!session ? <Login request={request} variant={variant} onLogin={setSession} /> : session.user.form_complete === false ? (
-            <FirstLoginForm request={request} session={session} onComplete={setSession} />
-          ) : (
-            <>
-              <View style={styles.topbar}>
-                <Pressable accessibilityRole="button" accessibilityLabel="Open navigation" onPress={()=>setMenuOpen(true)} style={styles.iconButton}><Text style={styles.iconText}>☰</Text></Pressable>
-                <Text accessibilityRole="header" numberOfLines={1} style={styles.topTitle}>{pageTitle}</Text>
-                <Pressable accessibilityRole="button" accessibilityLabel="Open profile" onPress={()=>setPage('profile')} style={styles.avatar}><Text style={styles.avatarText}>{session.user.name?.slice(0,1)?.toUpperCase()||'◉'}</Text></Pressable>
-              </View>
-              <Notice {...signOut} />
-              <NavigationDrawer visible={menuOpen} onClose={()=>setMenuOpen(false)} items={navigation||[]} active={page} onSelect={key=>{setPage(key);setMenuOpen(false);if(key==='home')setTab('plan');}} />
-              {session.user.role === 'owner' ? page==='profile' ? <ProfilePanel user={session.user} request={request} onSaved={user=>setSession(current=>({...current,user}))} onSignOut={doSignOut} signingOut={signOut.busy} /> : <OwnerDashboard request={request} page={page==='home'?'trainees':page} setPage={setPage} /> : page === 'profile' ? <ProfilePanel user={session.user} request={request} onSaved={user=>setSession(current=>({...current,user}))} onSignOut={doSignOut} signingOut={signOut.busy} />
-                : page === 'jobs' || page === 'gyms' ? <Discovery request={request} type={page === 'jobs' ? 'job' : 'membership'} />
-                : page === 'applications' ? <Applications request={request} role={session.user.role} />
-                : page === 'templates' ? <TemplateManager request={request} />
-                : page === 'trainees' || page === 'plans' ? <MemberList request={request} owner={false} />
-                : page === 'gym' ? <AssociationPanel request={request} kind="gym" user={session.user} onLeft={()=>{setSession(current=>({...current,user:{...current.user,gym_id:null,trainer_id:null,membership_id:null,membership_start:null,membership_end:null,forms_pending:0,form_complete:true}}));setPage('home');}} />
-                : page === 'trainer' ? <AssociationPanel request={request} kind="trainer" />
-                : page === 'assigned' ? <AssignedPlanList request={request} traineeId={session.user.id} />
-                : page === 'workouts' ? <WorkoutTracker request={request} traineeId={session.user.id} />
-                : page === 'workout-progress' ? <WorkoutAnalytics request={request} traineeId={session.user.id} />
-                : page === 'notifications' ? <NotificationsPanel request={request} />
-                : page === 'settings' ? <Card title="Settings"><Text style={styles.body}>Account settings</Text></Card>
-                : session.user.role === 'trainee' ? (
-                <>
-                  <View style={styles.row}>
-                    <Button label="Daily plan" secondary={tab !== 'plan'} onPress={() => setTab('plan')} />
-                    <Button label="Progress" secondary={tab !== 'progress'} onPress={() => setTab('progress')} />
-                  </View>
-                  {tab === 'plan' ? <DailyPlan request={request} traineeId={session.user.id} />
-                    : <History request={request} traineeId={session.user.id} canLog />}
-                </>
-              ) : <MemberList request={request} owner={false} />}
-            </>
-          )}
-        </ScrollView>
-      </SafeAreaView>
-    </SafeAreaProvider>
-  );
+  return <SafeAreaProvider>
+    <SafeAreaView style={styles.screen}>
+      <StatusBar barStyle="light-content" />
+      {session&&session.user.form_complete!==false&&<View style={styles.appHeader}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Go to home" onPress={()=>navigate('home')} style={styles.headerBrand}>
+          <View style={styles.brandMark}><Text style={styles.brandMarkText}>↗</Text></View>
+          <View><Text style={styles.headerBrandText}>Gym Mate</Text><Text style={styles.headerContext}>{page==='home'?(role==='owner'?'Owner':role==='trainer'?'Trainer':'Trainee'):pageTitle}</Text></View>
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="Open profile" onPress={()=>navigate('profile')} style={styles.avatar}>
+          <Text style={styles.avatarText}>{session.user.name?.slice(0,1)?.toUpperCase()||'◉'}</Text>
+        </Pressable>
+      </View>}
+      <ScrollView ref={scrollRef} style={styles.scroll} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        {(!session||session.user.form_complete===false)&&<View style={styles.brand}>
+          <View style={styles.brandMark}><Text style={styles.brandMarkText}>↗</Text></View>
+          <Text style={styles.product}>Gym Mate</Text>
+          <Text style={styles.subtitle}>{variant==='trainer'?'Trainer workspace':'Trainee app'}</Text>
+        </View>}
+        {!session?<Login request={request} variant={variant} onLogin={setSession} />
+          :session.user.form_complete===false?<FirstLoginForm request={request} session={session} onComplete={setSession} />
+          :page==='home'?<WorkspaceHome user={session.user} request={request} onNavigate={navigate} />
+          :page==='profile'?<ProfilePanel user={session.user} request={request} onSaved={user=>setSession(current=>({...current,user}))} onSignOut={doSignOut} signingOut={signOut.busy} />
+          :role==='owner'?(page==='members-hub'?<>
+              <DashboardIntro eyebrow="Owner workspace" title="Members" subtitle="Manage gym profiles and onboarding." />
+              <QuickLink symbol="◎" title="Trainers" subtitle="View and manage trainers" onPress={()=>navigate('trainers')} />
+              <QuickLink symbol="◎" title="Trainees" subtitle="View and manage trainees" onPress={()=>navigate('trainees')} />
+              <QuickLink symbol="+" title="Add member" subtitle="Create or connect a profile" onPress={()=>navigate('profiles')} />
+            </>:<OwnerDashboard request={request} page={page} setPage={navigate} />)
+          :page==='jobs'||page==='gyms'?<Discovery request={request} type={page==='jobs'?'job':'membership'} />
+          :page==='applications'?<Applications request={request} role={role} />
+          :page==='templates'?<TemplateManager request={request} />
+          :page==='trainees'||page==='plans'?<MemberList request={request} owner={false} />
+          :page==='gym'?<AssociationPanel request={request} kind="gym" user={session.user} onLeft={()=>{setSession(current=>({...current,user:{...current.user,gym_id:null,trainer_id:null,membership_id:null,membership_start:null,membership_end:null,forms_pending:0,form_complete:true}}));navigate('home');}} />
+          :page==='trainer'?<AssociationPanel request={request} kind="trainer" />
+          :page==='assigned'?<AssignedPlanList request={request} traineeId={session.user.id} />
+          :page==='workouts'?<WorkoutTracker request={request} traineeId={session.user.id} />
+          :page==='workout-progress'?<WorkoutAnalytics request={request} traineeId={session.user.id} />
+          :page==='history'?<History request={request} traineeId={session.user.id} canLog />
+          :page==='notifications'?<NotificationsPanel request={request} />
+          :page==='settings'?<Card title="Settings"><Text style={styles.body}>Account settings</Text></Card>
+          :null}
+        {session&&<Notice {...signOut} />}
+      </ScrollView>
+      {session&&session.user.form_complete!==false&&<>
+        <BottomNavigation items={primary} active={page} onSelect={navigate} onMore={()=>setMenuOpen(true)} />
+        <NavigationDrawer visible={menuOpen} onClose={()=>setMenuOpen(false)} items={navigation} active={page} onSelect={navigate} />
+      </>}
+    </SafeAreaView>
+  </SafeAreaProvider>;
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: palette.background },
-  content: { width: '100%', maxWidth: 620, alignSelf: 'center', padding: 22, paddingBottom: 44, gap: 16 },
-  brand: { marginVertical: 12, gap: 4 },
+  scroll: { flex: 1 },
+  content: { width: '100%', maxWidth: 620, alignSelf: 'center', paddingHorizontal: 18, paddingTop: 18, paddingBottom: 28, gap: 14 },
+  brand: { marginVertical: 16, gap: 8 },
+  appHeader: { width: '100%', maxWidth: 620, alignSelf: 'center', paddingHorizontal: 18, paddingVertical: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: 1, borderBottomColor: palette.line },
+  headerBrand: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  brandMark: { width: 38, height: 38, borderRadius: 12, backgroundColor: palette.accent, alignItems: 'center', justifyContent: 'center' },
+  brandMarkText: { color: palette.background, fontSize: 24, fontWeight: '900' },
+  headerBrandText: { color: palette.text, fontSize: 18, fontWeight: '800', letterSpacing: -0.6 },
+  headerContext: { color: palette.muted, fontSize: 11, fontWeight: '600' },
+  dashboardIntro: { gap: 4, paddingVertical: 4 },
+  eyebrow: { color: palette.muted, fontSize: 11, fontWeight: '700', letterSpacing: 1.2, textTransform: 'uppercase' },
+  greeting: { color: palette.text, fontSize: 34, fontWeight: '800', letterSpacing: -1.5 },
+  sectionTitle: { color: palette.text, fontSize: 22, fontWeight: '800', letterSpacing: -0.6, marginTop: 5 },
+  photoBanner: { minHeight: 190, borderRadius: 22, overflow: 'hidden', backgroundColor: palette.surface, justifyContent: 'center' },
+  bannerImage: { ...StyleSheet.absoluteFillObject, width: '100%', height: '100%' },
+  bannerShade: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(15,10,23,0.47)' },
+  bannerContent: { padding: 18, gap: 5, alignItems: 'flex-start' },
+  bannerEyebrow: { color: palette.accent, fontSize: 11, fontWeight: '800', letterSpacing: 1.2, textTransform: 'uppercase' },
+  bannerTitle: { color: '#FFFFFF', fontSize: 27, fontWeight: '800', letterSpacing: -1 },
+  bannerSubtitle: { color: '#F5EFFC', fontSize: 14, fontWeight: '600' },
+  bannerButton: { backgroundColor: palette.accent, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 11, marginTop: 7 },
+  quickLink: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, borderRadius: 16, padding: 12, minHeight: 66 },
+  quickIcon: { width: 40, height: 40, borderRadius: 12, backgroundColor: '#392A52', alignItems: 'center', justifyContent: 'center' },
+  quickSymbol: { color: palette.accent, fontSize: 21, fontWeight: '700' },
+  smallBody: { color: palette.muted, fontSize: 13, lineHeight: 19 },
+  chevron: { color: palette.muted, fontSize: 24 },
+  summaryRow: { flexDirection: 'row', gap: 10 },
+  summaryTile: { flex: 1, backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, borderRadius: 16, padding: 14, gap: 4 },
+  summaryValue: { color: palette.accent, fontSize: 28, fontWeight: '800', letterSpacing: -1 },
+  weekStrip: { flexDirection: 'row', backgroundColor: palette.surface, borderWidth: 1, borderColor: palette.line, borderRadius: 16, paddingVertical: 8, paddingHorizontal: 4 },
+  weekDay: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 48, gap: 4 },
+  weekLabel: { color: palette.muted, fontSize: 10, fontWeight: '700' },
+  weekNumber: { width: 29, height: 29, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  weekNumberActive: { backgroundColor: palette.accent },
+  weekNumberText: { color: palette.text, fontSize: 14, fontWeight: '700' },
+  weekNumberTextActive: { color: palette.background },
+  bottomNav: { flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', paddingHorizontal: 8, paddingVertical: 6, borderTopWidth: 1, borderTopColor: palette.line, backgroundColor: '#211B30' },
+  bottomItem: { flex: 1, minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 2 },
+  bottomIcon: { width: 42, height: 26, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+  bottomIconActive: { backgroundColor: '#392A52' },
+  bottomSymbol: { color: palette.muted, fontSize: 19, fontWeight: '700' },
+  bottomLabel: { color: palette.muted, fontSize: 10, fontWeight: '600' },
+  bottomActiveText: { color: palette.accent, fontWeight: '800' },
   topbar: { minHeight: 56, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, borderBottomWidth: 1, borderBottomColor: palette.line, paddingBottom: 8 },
   topTitle: { flex: 1, textAlign: 'center', color: palette.text, fontSize: 19, fontWeight: '800' },
   iconButton: { width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.surface },

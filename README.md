@@ -2,6 +2,8 @@
 
 Gym Mate connects gym owners, trainers, and trainees through two Expo React Native apps and a FastAPI backend.
 
+Both mobile apps use a shared dark violet design with role-specific dashboards, fitness photography and bottom navigation. Use **More** to reach secondary tools and account settings. On the trainee dashboard, select a day in the weekly strip to view that day's scheduled plans.
+
 | Location | Purpose |
 | --- | --- |
 | `mobile/trainer/` | Gym registration, member management, and coaching |
