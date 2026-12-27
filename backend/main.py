@@ -18,7 +18,8 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from decimal import Decimal
 
 
 @contextmanager
@@ -48,6 +49,11 @@ async def lifespan(app):
     if os.getenv("GYM_MATE_ENV") == "production":
         from .jobs import cipher
         cipher()
+        from .payments import enabled, settings
+        if enabled():
+            from .mfa import cipher as mfa_cipher
+            settings()
+            mfa_cipher()
         if not os.getenv("GYM_MATE_PUBLIC_URL","").startswith("https://"):
             raise RuntimeError("Production requires an HTTPS GYM_MATE_PUBLIC_URL.")
         endpoint=os.getenv("GYM_MATE_S3_ENDPOINT","")
@@ -288,6 +294,10 @@ async def lifespan(app):
         initialize(db)
         from .migrations import migrate
         migrate(db)
+        from .payments import init as init_payments
+        init_payments(db)
+        from .mfa import init as init_mfa
+        init_mfa(db)
     yield
 
 
@@ -410,6 +420,13 @@ class Membership(BaseModel):
     description: str = Field(default="", max_length=1000)
     benefits: str = Field(default="", max_length=2000)
     active: bool = True
+
+    @field_validator("price")
+    @classmethod
+    def currency_precision(cls, value):
+        if Decimal(str(value)) * 100 != (Decimal(str(value)) * 100).to_integral_value():
+            raise ValueError("Price must have at most two decimal places")
+        return value
 
 
 class Plan(BaseModel):
@@ -565,6 +582,12 @@ def profile(user, include_answers=False):
                                        "trainer_id", "details")}
     data.update({key: user[key] for key in ("member_code", "form_id", "membership_id",
                                             "membership_start", "membership_end") if key in user.keys()})
+    if user["role"] == "trainee":
+        from .payments import gym_today
+        today = gym_today().isoformat()
+        start, end = user["membership_start"], user["membership_end"]
+        data["membership_status"] = ("none" if not user["membership_id"] else
+            "scheduled" if start and start > today else "expired" if end and end <= today else "active")
     data["form_complete"] = True
     data["forms_pending"] = 0
     if include_answers and user["form_id"]:
@@ -690,7 +713,7 @@ def leave_gym(user=Depends(current_user)):
         else:
             revoke_shares(db, user["id"], gym_id)
             db.execute("UPDATE membership_offers SET status='revoked' WHERE user_id=? AND gym_id=? AND status='pending'", (user["id"],gym_id))
-            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",(user["id"],gym_id))
+            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status IN ('active','scheduled')",(user["id"],gym_id))
         archive_forms(db, user["id"], gym_id)
         message=(f"Trainer {user['name']} left {gym['name']}; {len(affected)} trainee(s) need reassignment."
                  if user["role"]=="trainer" else f"Trainee {user['name']} left {gym['name']}.")
@@ -906,12 +929,16 @@ def decide_membership_request(request_id:int,data:MembershipRequestDecision,user
                 quote = json.loads(row["plan_quote"]) if row["plan_quote"] else None
                 if not quote or any(plan[k] != v for k,v in quote.items()):
                     raise HTTPException(409,"Membership terms changed. Reject this request and ask the trainee to request again.")
-                start=date.today();end=start+timedelta(days=plan["duration_days"])
-                db.execute("UPDATE users SET membership_id=?,membership_start=?,membership_end=? WHERE id=?",(plan["id"],start.isoformat(),end.isoformat(),row["user_id"]))
-                db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
-                    price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (row["user_id"],user["gym_id"],plan["id"],plan["name"],plan["duration_days"],plan["price"],
-                     plan["benefits"],start.isoformat(),end.isoformat()))
+                from .payments import payment_required, queue_offer
+                if payment_required(plan, db):
+                    queue_offer(db,user["gym_id"],row["user_id"],plan)
+                else:
+                    start=date.today();end=start+timedelta(days=plan["duration_days"])
+                    db.execute("UPDATE users SET membership_id=?,membership_start=?,membership_end=? WHERE id=?",(plan["id"],start.isoformat(),end.isoformat(),row["user_id"]))
+                    db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
+                        price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (row["user_id"],user["gym_id"],plan["id"],plan["name"],plan["duration_days"],plan["price"],
+                         plan["benefits"],start.isoformat(),end.isoformat()))
             db.execute("UPDATE users SET gym_id=?,trainer_id=? WHERE id=?",(user["gym_id"],data.trainer_id,row["user_id"]))
             forms=db.execute("SELECT id FROM forms WHERE gym_id=? AND role='trainee' AND archived=0 ORDER BY id DESC",(user["gym_id"],)).fetchall()
             assign_forms(db,row["user_id"],[form["id"] for form in forms])
@@ -954,6 +981,10 @@ def login(data: Credentials, request: Request):
         if not stored.startswith("scrypt$"):
             db.execute("UPDATE users SET password=? WHERE id=? AND password=?",
                 (password_hash(data.password), user["id"], stored))
+        if user["role"] == "owner" and db.execute(
+            "SELECT 1 FROM owner_mfa WHERE user_id=? AND enabled=1",(user["id"],)).fetchone():
+            from .mfa import challenge
+            return challenge(db,user["id"])
         audit(db, "login_succeeded", user["id"], gym_id=user["gym_id"])
         return issue_session(db, user)
 
@@ -1096,12 +1127,17 @@ def respond_invitation(invitation_id:int, data:InvitationDecision, user=Depends(
                 (membership_id, gym_id)).fetchone()
             if not plan:
                 raise HTTPException(409, "Membership is no longer available")
+        from .payments import payment_required, queue_offer
+        paid_plan = payment_required(plan, db)
         db.execute("""UPDATE users SET gym_id=?,trainer_id=?,details=?,form_id=?,form_answers='{}',
             form_submitted=?,membership_id=?,membership_start=?,membership_end=? WHERE id=?""",
             (gym_id, trainer_id, payload.get("details", ""), form_ids[0] if form_ids else None,
-             int(not form_ids), membership_id, payload.get("membership_start"), payload.get("membership_end"), user["id"]))
+             int(not form_ids), None if paid_plan else membership_id, None if paid_plan else payload.get("membership_start"),
+             None if paid_plan else payload.get("membership_end"), user["id"]))
         assign_forms(db, user["id"], form_ids)
-        if plan:
+        if paid_plan:
+            queue_offer(db,gym_id,user["id"],plan)
+        elif plan:
             db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,
                 price,benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""",
                 (user["id"], gym_id, plan["id"], plan["name"], plan["duration_days"], plan["price"],
@@ -1125,7 +1161,10 @@ def member_detail(member_id:int,user=Depends(current_user)):
         else: raise HTTPException(403,"This action is unavailable for your account")
         if not row: raise HTTPException(404,"Member unavailable")
         result=profile(row)
-        result["membership_history"]=[dict(item) for item in db.execute("SELECT * FROM membership_enrollments WHERE user_id=? AND gym_id=? ORDER BY created_at DESC",(member_id,user["gym_id"]))]
+        result["membership_history"]=[dict(item) for item in db.execute("""SELECT e.*,
+            EXISTS(SELECT 1 FROM payments p WHERE p.enrollment_id=e.id) AS gateway_payment
+            FROM membership_enrollments e WHERE e.user_id=? AND e.gym_id=? ORDER BY e.created_at DESC""",
+            (member_id,user["gym_id"]))]
         if user["role"] != "owner":
             result.pop("membership_history", None)
         return result
@@ -1141,6 +1180,13 @@ def update_member(member_id:int,data:MemberUpdate,user=Depends(current_user)):
         if not member: raise HTTPException(404,"Member unavailable")
         if data.membership_id != member["membership_id"]:
             raise HTTPException(409, "Send a membership offer for the member to accept.")
+        if (data.membership_start and data.membership_start.isoformat() != member["membership_start"]) or (
+            data.membership_end and data.membership_end.isoformat() != member["membership_end"]
+        ):
+            from .payments import enabled
+            if enabled() or db.execute("SELECT 1 FROM payments WHERE user_id=? AND gym_id=? LIMIT 1",
+                                       (member_id,user["gym_id"])).fetchone():
+                raise HTTPException(409, "Use the recorded membership and freeze workflows to change dates.")
         trainer_id=None
         if member["role"]=="trainee" and data.trainer_id is not None:
             trainer=db.execute("SELECT id FROM users WHERE id=? AND gym_id=? AND role='trainer'",(data.trainer_id,user["gym_id"])).fetchone()
@@ -1187,7 +1233,7 @@ def remove_member(member_id:int,user=Depends(current_user)):
         if member["role"]=="trainee":
             revoke_shares(db, member_id, user["gym_id"])
             db.execute("UPDATE membership_offers SET status='revoked' WHERE user_id=? AND gym_id=? AND status='pending'", (member_id,user["gym_id"]))
-            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",(member_id,user["gym_id"]))
+            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status IN ('active','scheduled')",(member_id,user["gym_id"]))
         archive_forms(db, member_id, user["gym_id"])
         db.execute("UPDATE users SET gym_id=NULL,trainer_id=NULL,membership_id=NULL,membership_start=NULL,membership_end=NULL,form_id=NULL,form_answers='{}',form_submitted=1 WHERE id=?",(member_id,))
 
@@ -1937,3 +1983,8 @@ install_product(app, sys.modules[__name__])
 
 from .media import install as install_media
 install_media(app, sys.modules[__name__])
+
+from .payments import install as install_payments
+install_payments(app, sys.modules[__name__])
+from .mfa import install as install_mfa
+install_mfa(app, sys.modules[__name__])

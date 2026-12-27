@@ -5,7 +5,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -331,10 +331,12 @@ def install(app, api):
 
     class FreezeDecision(BaseModel):
         accept: bool
+        code: str = Field(default="",max_length=6)
 
     @app.put("/owner/membership-freezes/{freeze_id}")
-    def decide_freeze(freeze_id: int, data: FreezeDecision, user=Depends(api.current_user)):
+    def decide_freeze(freeze_id: int, data: FreezeDecision, request: Request, user=Depends(api.current_user)):
         api.require_role(user,"owner")
+        api.throttle(request,"freeze_decision",str(user["id"]))
         with api.database() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT * FROM membership_freezes WHERE id=? AND gym_id=? AND status='pending'",
@@ -342,14 +344,33 @@ def install(app, api):
             if not row:
                 raise HTTPException(404,"Freeze unavailable.")
             if data.accept:
-                member=db.execute("SELECT membership_end FROM users WHERE id=? AND gym_id=? AND membership_id IS NOT NULL",
+                from .payments import enabled, gym_today
+                protected = enabled() or db.execute("SELECT 1 FROM gym_payment_accounts WHERE gym_id=?",
+                                                     (user["gym_id"],)).fetchone()
+                if protected:
+                    from .mfa import check
+                    check(db,user["id"],data.code)
+                member=db.execute("SELECT membership_id,membership_start,membership_end FROM users WHERE id=? AND gym_id=? AND membership_id IS NOT NULL",
                                   (row["user_id"],user["gym_id"])).fetchone()
                 if not member or not member["membership_end"]:
                     raise HTTPException(409,"Membership unavailable.")
+                if protected and (member["membership_end"] <= gym_today().isoformat()
+                    or row["starts_on"] < max(gym_today().isoformat(), member["membership_start"] or "")
+                    or row["ends_on"] >= member["membership_end"]):
+                    raise HTTPException(409,"Freeze must fall within the current membership period.")
                 days=(date.fromisoformat(row["ends_on"])-date.fromisoformat(row["starts_on"])).days+1
                 end=(date.fromisoformat(member["membership_end"])+timedelta(days=days)).isoformat()
                 db.execute("UPDATE users SET membership_end=? WHERE id=?", (end,row["user_id"]))
-                # Keep original enrollment quote dates intact; freeze records explain the extension.
+                # Keep paid access periods contiguous when a freeze extends the current period.
+                db.execute("""UPDATE membership_enrollments SET end_date=? WHERE user_id=? AND gym_id=?
+                    AND membership_id=? AND start_date=? AND status='active'""",
+                    (end,row["user_id"],user["gym_id"],member["membership_id"],member["membership_start"]))
+                for future in db.execute("""SELECT id,start_date,end_date FROM membership_enrollments
+                    WHERE user_id=? AND gym_id=? AND status='scheduled' ORDER BY start_date""",
+                    (row["user_id"],user["gym_id"])).fetchall():
+                    db.execute("UPDATE membership_enrollments SET start_date=?,end_date=? WHERE id=?",
+                        ((date.fromisoformat(future["start_date"])+timedelta(days=days)).isoformat(),
+                         (date.fromisoformat(future["end_date"])+timedelta(days=days)).isoformat(),future["id"]))
             status="accepted" if data.accept else "rejected"
             db.execute("UPDATE membership_freezes SET status=? WHERE id=?", (status,freeze_id))
             api.notify(db,row["user_id"],"membership","Your membership freeze request was reviewed.")

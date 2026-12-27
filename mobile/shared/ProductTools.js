@@ -32,6 +32,7 @@ function Tool({tab,request,role,ui}) {
   const [kind,setKind]=useState(role==='trainer'?'assessments':'goals');
   const [target,setTarget]=useState(''),[value,setValue]=useState(''),[unit,setUnit]=useState('');
   const [replaces,setReplaces]=useState(null),[limit,setLimit]=useState(''),[attendance,setAttendance]=useState(true),[membership,setMembership]=useState(false);
+  const [freezeId,setFreezeId]=useState(null),[freezeCode,setFreezeCode]=useState('');
   const action=useAction();
   async function load(){
     if(tab==='Announcements')setRows(await request('/announcements'));
@@ -114,7 +115,12 @@ function Tool({tab,request,role,ui}) {
         <Button label="Request freeze" disabled={action.busy||!start||!end} onPress={()=>change('/me/membership-freeze','POST',{starts_on:start,ends_on:end})}/>
       </>}
       {rows.map(r=>row(r.id,<>{label((role==='owner'?'Member '+r.user_id+' · ':'')+r.status)}{body(r.starts_on+' to '+r.ends_on)}
-        {role==='owner'&&r.status==='pending'&&[true,false].map(accept=><Button key={String(accept)} label={accept?'Approve':'Reject'} secondary={!accept} onPress={()=>change('/owner/membership-freezes/'+r.id,'PUT',{accept})}/>)}</>))}
+        {role==='owner'&&r.status==='pending'&&<>
+          <Button label="Approve" onPress={()=>setFreezeId(r.id)}/>
+          <Button label="Reject" secondary onPress={()=>change('/owner/membership-freezes/'+r.id,'PUT',{accept:false})}/>
+          {freezeId===r.id&&<>{field('Authenticator code for online memberships',freezeCode,setFreezeCode,{keyboardType:'number-pad'})}
+            <Button label="Confirm approval" onPress={()=>{change('/owner/membership-freezes/'+r.id,'PUT',{accept:true,code:freezeCode});setFreezeId(null);setFreezeCode('');}}/></>}
+        </>}</>))}
     </>}
     {tab==='Attendance'&&<>
       {field('Date · YYYY-MM-DD',day,setDay)}

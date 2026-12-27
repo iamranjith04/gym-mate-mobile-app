@@ -1,31 +1,42 @@
+x-payment-env: &payment-env
+  GYM_MATE_PAYMENTS_ENABLED: ${GYM_MATE_PAYMENTS_ENABLED:-0}
+  GYM_MATE_ALLOW_LIVE_PAYMENTS: ${GYM_MATE_ALLOW_LIVE_PAYMENTS:-0}
+  GYM_MATE_MFA_KEY: ${GYM_MATE_MFA_KEY:-}
+  GYM_MATE_CHECKOUT_SECRET: ${GYM_MATE_CHECKOUT_SECRET:-}
+  RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+  RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+  RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+  GYM_MATE_TIMEZONE: ${GYM_MATE_TIMEZONE:-Asia/Kolkata}
+x-app-env: &app-env
+  GYM_MATE_ENV: ${GYM_MATE_ENV:-development}
+  GYM_MATE_DB: /data/gym-mate.sqlite3
+  GYM_MATE_MEDIA_DIR: /data/media
+  GYM_MATE_STORAGE: ${GYM_MATE_STORAGE:-local}
+  GYM_MATE_PUBLIC_URL: ${GYM_MATE_PUBLIC_URL:-}
+  GYM_MATE_S3_BUCKET: ${GYM_MATE_S3_BUCKET:-}
+  GYM_MATE_S3_REGION: ${GYM_MATE_S3_REGION:-}
+  GYM_MATE_S3_SSE: ${GYM_MATE_S3_SSE-AES256}
+  GYM_MATE_S3_ENDPOINT: ${GYM_MATE_S3_ENDPOINT:-}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+  GYM_MATE_JOB_KEY: ${GYM_MATE_JOB_KEY:?Run scripts/configure.py first}
+  GYM_MATE_MAIL_DIR: ${GYM_MATE_MAIL_DIR-/data/mail}
+  GYM_MATE_MAIL_FROM: ${GYM_MATE_MAIL_FROM:-Gym Mate <noreply@gymmate.local>}
+  GYM_MATE_SMTP_HOST: ${GYM_MATE_SMTP_HOST:-}
+  GYM_MATE_SMTP_PORT: ${GYM_MATE_SMTP_PORT:-587}
+  GYM_MATE_SMTP_USER: ${GYM_MATE_SMTP_USER:-}
+  GYM_MATE_SMTP_PASSWORD: ${GYM_MATE_SMTP_PASSWORD:-}
+  GYM_MATE_DELETION_GRACE_DAYS: ${GYM_MATE_DELETION_GRACE_DAYS:-7}
+  EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
+  GYM_MATE_TRUSTED_PROXIES: ${GYM_MATE_TRUSTED_PROXIES:-127.0.0.1,172.30.47.10}
 services:
   api:
     build: .
     image: gym-mate-api:local
     restart: unless-stopped
-    environment: &app-env
-      GYM_MATE_ENV: ${GYM_MATE_ENV:-development}
-      GYM_MATE_DB: /data/gym-mate.sqlite3
-      GYM_MATE_MEDIA_DIR: /data/media
-      GYM_MATE_STORAGE: ${GYM_MATE_STORAGE:-local}
-      GYM_MATE_PUBLIC_URL: ${GYM_MATE_PUBLIC_URL:-}
-      GYM_MATE_S3_BUCKET: ${GYM_MATE_S3_BUCKET:-}
-      GYM_MATE_S3_REGION: ${GYM_MATE_S3_REGION:-}
-      GYM_MATE_S3_SSE: ${GYM_MATE_S3_SSE-AES256}
-      GYM_MATE_S3_ENDPOINT: ${GYM_MATE_S3_ENDPOINT:-}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
-      GYM_MATE_JOB_KEY: ${GYM_MATE_JOB_KEY:?Run scripts/configure.py first}
-      GYM_MATE_MAIL_DIR: ${GYM_MATE_MAIL_DIR-/data/mail}
-      GYM_MATE_MAIL_FROM: ${GYM_MATE_MAIL_FROM:-Gym Mate <noreply@gymmate.local>}
-      GYM_MATE_SMTP_HOST: ${GYM_MATE_SMTP_HOST:-}
-      GYM_MATE_SMTP_PORT: ${GYM_MATE_SMTP_PORT:-587}
-      GYM_MATE_SMTP_USER: ${GYM_MATE_SMTP_USER:-}
-      GYM_MATE_SMTP_PASSWORD: ${GYM_MATE_SMTP_PASSWORD:-}
-      GYM_MATE_DELETION_GRACE_DAYS: ${GYM_MATE_DELETION_GRACE_DAYS:-7}
-      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
-      GYM_MATE_TRUSTED_PROXIES: ${GYM_MATE_TRUSTED_PROXIES:-127.0.0.1,172.30.47.10}
+    environment:
+      <<: [*payment-env, *app-env]
     ports:
       - "127.0.0.1:${GYM_MATE_PORT:-8000}:8000"
     volumes:
@@ -42,6 +53,18 @@ services:
     restart: unless-stopped
     command: ["python", "-m", "backend.jobs"]
     environment: *app-env
+    volumes:
+      - gym-data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+  payment-worker:
+    build: .
+    image: gym-mate-api:local
+    restart: unless-stopped
+    command: ["python", "-m", "backend.payment_worker"]
+    environment:
+      <<: [*payment-env, *app-env]
     volumes:
       - gym-data:/data
     depends_on:

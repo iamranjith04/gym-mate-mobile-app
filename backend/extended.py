@@ -393,6 +393,7 @@ def install(app, api):
         return {"status":"pending"}
 
     def attach(db, user_id, inv):
+        from .payments import payment_required, queue_offer
         payload = json.loads(inv["payload"])
         validate_invite(db, inv["gym_id"], inv["role"], payload)
         db.execute("UPDATE users SET gym_id=?,trainer_id=? WHERE id=?",
@@ -404,13 +405,16 @@ def install(app, api):
             quote = payload.get("plan_quote")
             if quote and any(plan[k] != v for k,v in quote.items()):
                 raise HTTPException(409, "Membership terms changed. Ask the gym for a new invitation.")
-            start = date.today()
-            end = start + timedelta(days=plan["duration_days"])
-            db.execute("UPDATE users SET membership_id=?,membership_start=?,membership_end=? WHERE id=?",
-                       (plan_id, start.isoformat(), end.isoformat(), user_id))
-            db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,price,
-                benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""", (user_id, inv["gym_id"], plan_id, plan["name"],
-                plan["duration_days"], plan["price"], plan["benefits"], start.isoformat(), end.isoformat()))
+            if payment_required(plan, db):
+                queue_offer(db, inv["gym_id"], user_id, plan)
+            else:
+                start = date.today()
+                end = start + timedelta(days=plan["duration_days"])
+                db.execute("UPDATE users SET membership_id=?,membership_start=?,membership_end=? WHERE id=?",
+                           (plan_id, start.isoformat(), end.isoformat(), user_id))
+                db.execute("""INSERT INTO membership_enrollments(user_id,gym_id,membership_id,plan_name,duration_days,price,
+                    benefits,start_date,end_date) VALUES (?,?,?,?,?,?,?,?,?)""", (user_id, inv["gym_id"], plan_id, plan["name"],
+                    plan["duration_days"], plan["price"], plan["benefits"], start.isoformat(), end.isoformat()))
         db.execute("UPDATE email_invites SET status='accepted' WHERE id=?", (inv["id"],))
         api.audit(db, "email_invitation_accepted", user_id, gym_id=inv["gym_id"])
 
@@ -693,6 +697,8 @@ def install_privacy(app, api):
     def payment_status(enrollment_id: int, data: PaymentStatus, user=Depends(api.current_user)):
         api.require_role(user, "owner")
         with api.database() as db:
+            if db.execute("SELECT 1 FROM payments WHERE enrollment_id=?", (enrollment_id,)).fetchone():
+                raise HTTPException(409, "Gateway payment status is managed by the provider.")
             result = db.execute("UPDATE membership_enrollments SET payment_status=? WHERE id=? AND gym_id=?",
                                 (data.status,enrollment_id,user["gym_id"]))
             if not result.rowcount:
@@ -707,7 +713,7 @@ def install_privacy(app, api):
             db.execute("BEGIN IMMEDIATE")
             if not user["gym_id"] or not user["membership_id"]:
                 raise HTTPException(409, "No active membership to cancel.")
-            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status='active'",
+            db.execute("UPDATE membership_enrollments SET status='ended' WHERE user_id=? AND gym_id=? AND status IN ('active','scheduled')",
                        (user["id"],user["gym_id"]))
             db.execute("UPDATE users SET membership_id=NULL,membership_start=NULL,membership_end=NULL WHERE id=?", (user["id"],))
             db.execute("UPDATE membership_offers SET status='revoked' WHERE user_id=? AND gym_id=? AND status='pending'",
@@ -720,9 +726,11 @@ def install_privacy(app, api):
     @app.get("/me/membership")
     def my_membership(user=Depends(api.current_user)):
         api.require_role(user, "trainee")
+        from .payments import gym_today
         with api.database() as db:
             return [dict(r) for r in db.execute("""SELECT gym_id,plan_name,duration_days,price,benefits,
-                start_date,end_date,payment_status,CASE WHEN status='active' AND end_date<date('now') THEN 'expired' ELSE status END AS status FROM membership_enrollments WHERE user_id=? ORDER BY id DESC""", (user["id"],))]
+                start_date,end_date,payment_status,CASE WHEN status='active' AND end_date<=? THEN 'expired' ELSE status END AS status
+                FROM membership_enrollments WHERE user_id=? ORDER BY id DESC""", (gym_today().isoformat(),user["id"]))]
 
     class PushDevice(BaseModel):
         token: str = Field(min_length=20, max_length=200)
@@ -950,6 +958,9 @@ def install_privacy(app, api):
                                   (offer["membership_id"],user["gym_id"])).fetchone()
                 if not plan or any(plan[k] != v for k,v in json.loads(offer["quote"]).items()):
                     raise HTTPException(409, "Membership terms changed. Request a new offer.")
+                from .payments import payment_required
+                if payment_required(plan, db):
+                    raise HTTPException(409, "Use checkout to pay for this membership.")
                 start = date.today()
                 if user["membership_id"] == plan["id"] and user["membership_end"]:
                     start = max(start, date.fromisoformat(user["membership_end"]))

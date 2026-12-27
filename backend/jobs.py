@@ -36,14 +36,10 @@ def schedule(db):
     from .main import audit, password_hash, revoke_shares, archive_forms
     from .extended import deliver_direct
     now = int(time.time())
-    # Alerts are idempotent per enrollment and appointment.
-    for row in db.execute("""SELECT e.id,e.user_id,e.gym_id,e.end_date FROM membership_enrollments e
-        JOIN users u ON u.id=e.user_id AND u.gym_id=e.gym_id WHERE e.status='active'
-        AND e.end_date BETWEEN date('now') AND date('now','+7 days')""").fetchall():
-        key = f"expiry:{row['id']}"
-        if db.execute("INSERT OR IGNORE INTO job_events(key) VALUES (?)", (key,)).rowcount:
-            from .main import notify
-            notify(db, row["user_id"], "membership", "Your membership expires within seven days.")
+    from .payments import membership_tick
+    from . import main as api
+    membership_tick(db, api)
+    # Appointment reminders are idempotent per appointment.
     for row in db.execute("""SELECT * FROM appointments WHERE status='accepted'
         AND starts_at BETWEEN ? AND ?""", (now, now + 3600)).fetchall():
         key = f"appointment:{row['id']}:{row['starts_at']}"
