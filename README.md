@@ -1,19 +1,14 @@
 # Gym Mate
 
-Gym Mate connects gym owners, trainers and trainees through two Expo apps and a FastAPI service.
+Gym Mate is a mobile platform for managing gym memberships and coaching. Gym owners manage members, plans and payments, trainers assign workouts and diets, and trainees track progress and manage their memberships.
 
-| Location | Purpose |
-| --- | --- |
-| `backend/main.py` | API, SQLite migrations and existing gym workflows |
-| `backend/extended.py` | Verified accounts, invitations, privacy, reporting and customer tools |
-| `mobile/shared/GymMate.js` | Shared role-specific mobile UI |
-| `mobile/trainer/` | Owner and trainer app, Metro port 8081 |
-| `mobile/trainee/` | Trainee app, Metro port 8082 |
-| `backend/tests/` | API workflow and security regression tests |
+The project includes two Expo apps and a FastAPI backend with SQLite. The owner and trainer experience lives in the trainer app. Trainees use the separate trainee app.
 
-## Local setup
+## How to run locally
 
-Use Python 3.10 or newer, Node.js 20.19 or newer and npm.
+### 1. Install dependencies
+
+Use Python 3.10 or newer, Node.js 20.19 or newer and npm. Run these commands from the repository root.
 
 ~~~sh
 python3 -m venv .venv
@@ -21,24 +16,80 @@ python3 -m venv .venv
 npm install
 ~~~
 
-Configure a local mailbox before starting the API. This directory contains live verification and reset codes. Keep it private and delete its contents when finished.
+### 2. Start the backend
+
+For local development, write verification emails to a private local mailbox.
 
 ~~~sh
+export GYM_MATE_ENV=development
 export GYM_MATE_MAIL_DIR="$PWD/.local-mail"
 export GYM_MATE_DB="$PWD/gym-mate.sqlite3"
+unset GYM_MATE_JOB_KEY
 .venv/bin/python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ~~~
 
-On Windows, use `.venv\Scripts\python.exe`, set environment variables with `$env:NAME = 'value'`, and run npm with `npm.cmd` if needed.
+The API is available at http://localhost:8000 and its interactive documentation at http://localhost:8000/docs.
 
-Start each app in a separate terminal.
+### 3. Start the mobile apps
+
+Open two separate terminals at the repository root.
 
 ~~~sh
 npm run trainer
+~~~
+
+~~~sh
 npm run trainee
 ~~~
 
-Use a compatible Expo Go client or a development build. For physical devices, set `EXPO_PUBLIC_API_URL` to the API computer's LAN address before starting Expo. Android emulators default to `http://10.0.2.2:8000` and iOS simulators to `http://localhost:8000`. Release builds require HTTPS. Rebuild native development clients after adding native packages. Standalone Android maps require a restricted `GOOGLE_MAPS_API_KEY`.
+The trainer app uses Metro port 8081 and the trainee app uses 8082. Open each with a compatible Expo Go client or development build.
+
+Android emulators use `http://10.0.2.2:8000` by default. iOS simulators use `http://localhost:8000`. For a physical device on the same network, set the API address before starting each Expo app.
+
+~~~sh
+export EXPO_PUBLIC_API_URL="http://YOUR_COMPUTER_LAN_IP:8000"
+~~~
+
+Release builds require HTTPS. Rebuild the development client when native dependencies change. Standalone Android maps require a restricted `GOOGLE_MAPS_API_KEY`.
+
+On Windows, use `.venv\Scripts\python.exe`, set environment variables with `$env:NAME = 'value'`, and use `npm.cmd` if needed.
+
+### 4. Verify your account
+
+Register in the appropriate app. Development verification and reset messages are written as `.eml` files in `.local-mail/`.
+
+~~~sh
+ls -t .local-mail/*.eml | head
+~~~
+
+Open the newest message for your address locally and enter its code in the app. Codes expire after 30 minutes. These files contain credentials, so keep them private.
+
+A registration response of HTTP 200 does not confirm inbox delivery. If `GYM_MATE_JOB_KEY` is configured, run `python -m backend.jobs` with the same environment and database as the API. For real email delivery, configure SMTP as described in [Production configuration](#production-configuration). Compose loads its own `.env` configuration.
+
+## Features and roles
+
+| Role | Main features |
+| --- | --- |
+| Owner | Manage gym profiles, trainers and trainees, onboarding forms, membership plans and offers, attendance, reports, announcements and payment reviews. |
+| Trainer | View assigned trainees, build workout and diet plans, manage appointments and exchange coaching messages with consenting trainees. |
+| Trainee | Join a gym, review offers, renew or change membership plans, view payment history, record workouts and progress, manage privacy and coaching messages. |
+| Receptionist | View permitted member and attendance information according to owner-assigned permissions. |
+
+Membership status badges show active, expired or scheduled access. The notification worker sends expiry reminders and queues expiry emails. Optional Razorpay Route checkout supports manual renewals and plan changes. Owners can request account linking and payment reviews with an authenticator. An authorized operator verifies account ownership and handles refunds through Razorpay. See [Membership payments](#membership-payments) for setup and live-release checks.
+
+## Project structure
+
+| Location | Purpose |
+| --- | --- |
+| `backend/main.py` | FastAPI routes, authentication, SQLite schema and gym workflows |
+| `backend/extended.py` | Verified accounts, invitations, privacy, membership offers and reporting |
+| `backend/payments.py` | Razorpay orders, verification, reconciliation and membership fulfillment |
+| `backend/mfa.py` | Owner authenticator enrollment and login |
+| `backend/jobs.py` | Email, notification and membership scheduling worker |
+| `mobile/shared/GymMate.js` | Shared role-specific mobile UI |
+| `mobile/trainer/` | Owner and trainer app |
+| `mobile/trainee/` | Trainee app |
+| `backend/tests/` | API workflow and security regression tests |
 
 ## Account and invitation workflow
 
@@ -58,7 +109,7 @@ The trainee controls sharing under **Privacy and sharing**. Workout and progress
 
 Users can export their own data and submit a password-confirmed deletion request in Settings. Deletion requests can be cancelled during the grace period. The worker anonymizes non-owner accounts after the configured delay. Owner requests require operator review. Establish a retention and deletion process before launch, including backups and legally retained records.
 
-Owners can review membership activity, self-reported gym check-ins, renewals and trainer workload. Workout participation summaries require opt-in and at least five consenting participants. Membership changes and renewals are sent as offers for the trainee to accept. Requests and invitations preserve the quoted terms and reject changed terms. No payment is collected by the app.
+Owners can review membership activity, self-reported gym check-ins, renewals and trainer workload. Workout participation summaries require opt-in and at least five consenting participants. Membership changes and renewals can be sent as offers for the trainee to accept. Requests and invitations preserve quoted terms. Optional Razorpay Route checkout is described below.
 
 Trainers can use the exercise library, assign dated programs and message assigned trainees. The trainee app provides workout drafts, progress charts, membership history, coaching messages and updates. Optional reminders are local device notifications at 6 pm. Weight preferences use kilograms or pounds, while the API stores kilograms.
 
@@ -73,7 +124,66 @@ Configure SMTP on the API host using `GYM_MATE_SMTP_HOST`, `GYM_MATE_SMTP_PORT` 
 - Configure production `EXPO_PUBLIC_API_URL`, signing credentials and store builds. Test verification email delivery, local notifications, location permissions and secure storage on real devices.
 - Review applicable privacy and health-data obligations for the launch market. Validate the consent wording and retention policy before collecting real health information.
 
-The application does not configure infrastructure, email domain authentication, store signing, payment processing or account deletion operations for you.
+The application does not configure infrastructure, email domain authentication, store signing, Razorpay merchant approval or account deletion operations for you.
+
+## Membership payments
+
+Online payments are disabled by default. The integration uses Razorpay Standard Checkout in the device browser and Route linked accounts for independent gyms. The app returns to the membership screen to check the server status. Manual renewals and plan changes are supported. Automatic debits are outside this release.
+
+Paid plans require verified checkout when `GYM_MATE_PAYMENTS_ENABLED=1`. Existing linked gyms continue to require payment if collection is switched off. Free plans and legacy gyms with payments disabled retain their existing offer workflow. New plans start after the current access period. Dates use an exclusive end date and the deployment-wide `GYM_MATE_TIMEZONE`, defaulting to `Asia/Kolkata`.
+
+### Sandbox setup
+
+1. Create a separate staging deployment and database. Obtain Razorpay test keys and confirm Route access and the intended funds flow with Razorpay. Test credentials must never be used against production.
+2. Run `python3 scripts/configure.py` for a new local configuration. It generates independent job, MFA and checkout keys. For an existing deployment, securely generate and configure `GYM_MATE_MFA_KEY` as a Fernet key and `GYM_MATE_CHECKOUT_SECRET` as a random secret of at least 32 characters. Preserve keys across restarts and backups.
+3. Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `GYM_MATE_PUBLIC_URL` to the public HTTPS API origin, and `GYM_MATE_PAYMENTS_ENABLED=1`. Keep `GYM_MATE_ALLOW_LIVE_PAYMENTS=0`. Configure SMTP and the job key for email delivery. Never commit or share secrets.
+4. Configure the Razorpay webhook URL `https://YOUR_DOMAIN/webhooks/razorpay` with the same webhook secret. Subscribe to payment authorization/capture and refund events. Enable automatic capture in the provider settings. Allow the checkout domain as required by Razorpay. Use HTTPS and redact checkout URLs from proxy/access logs.
+5. Start the API, notification worker, payment reconciliation worker and HTTPS proxy. Compose includes all three application services. For non-Compose deployments run `python -m backend.jobs` and `python -m backend.payment_worker` separately alongside the API.
+
+### Connecting a gym
+
+The owner opens **Payments**, enrolls an authenticator, signs in again and requests a connection. The request contains no bank details. An authorized operator independently verifies the gym owner and completes Razorpay Route onboarding and KYC through the provider-approved process. The operator must verify the linked account belongs to that gym before linking it. The application does not collect bank documents.
+
+The following commands run inside the API container. Replace the example IDs and operator name with verified values. The product ID is the Route product configuration ID.
+
+~~~sh
+docker compose exec api python -m backend.payments list-links --gym-id 42
+docker compose exec api python -m backend.payments link --gym-id 42 \
+  --account-id acc_EXAMPLE --product-id acc_prd_EXAMPLE \
+  --confirm-gym-name "Example Gym" --operator ops_user
+~~~
+
+The CLI checks the provider account and activated Route product. For a bank change, verify the request independently, disable the old mapping and resolve outstanding checkouts before replacing it. Pass `--expected-old-account-id` to `link` when replacing a mapping. The provider must verify the new settlement destination. The CLI cannot establish legal ownership by itself.
+
+~~~sh
+docker compose exec api python -m backend.payments disable --gym-id 42 --operator ops_user
+~~~
+
+### Payment operations
+
+The backend creates an order with the gym's linked account and verifies the captured payment, amount, currency and Route transfer before granting access. Signed webhooks, checkout verification and the reconciliation worker share the same transactional fulfillment path. Interrupted or ambiguous orders remain pending for reconciliation. A late capture or changed membership goes to review. Payment capture and bank settlement are separate states.
+
+Owners can request review with a fresh authenticator code. Refunds and transfer reversals are handled by authorized operators in Razorpay under the agreed refund policy. The app does not initiate refunds automatically. Review provider records before any refund, and confirm any required Route reversal. Partial refunds and disputes require manual review.
+
+~~~sh
+docker compose exec api python -m backend.payments list-review --gym-id 42
+docker compose exec api python -m backend.payments close-review --gym-id 42 \
+  --payment-id 105 --operator ops_user
+~~~
+
+For an unfulfilled payment that has been fully refunded, use `resolve-refund` with the payment ID and operator. For an already fulfilled period, first review the access consequences and add `--revoke-access`. The command verifies the full refund with Razorpay before revoking that period. Use `resolve-empty` with `--confirm-no-order` only after checking the provider for an unresolved order creation older than 30 minutes. All changes require `--operator`.
+
+Lost owner authenticators require independent identity verification by an authorized operator. The recovery command revokes all owner sessions and forces re-enrollment.
+
+~~~sh
+docker compose exec api python -m backend.mfa --user-id 123 --verified-identity
+~~~
+
+### Release checks
+
+Run `.venv/bin/python -m unittest discover -s backend/tests -p test_payments.py -v` for simulated payment security tests. Test actual Razorpay sandbox payments, delayed and duplicate webhooks, UPI and card flows on devices, settlements, refunds and email delivery in staging. Monitor the payment worker, failed jobs, pending reviews and provider settlement reports. Protect the database and backups with encryption and restricted access.
+
+Live collection requires a separate production database, live keys, provider approval and `GYM_MATE_ALLOW_LIVE_PAYMENTS=1`. Complete independent security review, verify HTTPS and operational recovery, and confirm tax, privacy and PCI obligations before enabling it. Shared sandbox credentials must never be used in production.
 
 ## Demo data
 

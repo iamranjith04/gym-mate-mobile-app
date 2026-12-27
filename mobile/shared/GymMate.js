@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, AppState, Image, Modal, Platform, Pressable, Share, ScrollView, StatusBar, StyleSheet,
+  ActivityIndicator, Alert, Animated, AppState, Image, Linking, Modal, Platform, Pressable, Share, ScrollView, StatusBar, StyleSheet,
   Text, TextInput, View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -168,6 +168,7 @@ function WorkspaceHome({ user, request, onNavigate }) {
     <QuickLink symbol="▤" title="Forms" subtitle="Manage onboarding forms" onPress={()=>onNavigate('forms')} />
     <QuickLink symbol="↗" title="Reports" subtitle="Membership activity and renewals" onPress={()=>onNavigate('reports')}/>
     <QuickLink symbol="◈" title="Memberships" subtitle="Plans and pricing" onPress={()=>onNavigate('memberships')} />
+    <QuickLink symbol="₹" title="Payments" subtitle="Payment account and transactions" onPress={()=>onNavigate('payments')} />
     <QuickLink symbol="◷" title="Notifications" subtitle={data?`${data.unread} unread updates`:'Gym updates'} onPress={()=>onNavigate('notifications')} />
     {!!action.error&&<Button label="Retry dashboard" secondary onPress={()=>action.run(load)} />}
   </>;
@@ -388,14 +389,21 @@ function Login({ request, variant, onLogin }) {
   const [mode,setMode]=useState('login');
   const [name,setName]=useState('');const [gym,setGym]=useState('');const [location,setLocation]=useState(null);
   const [email,setEmail]=useState('');const [password,setPassword]=useState('');const [code,setCode]=useState('');
+  const [challenge,setChallenge]=useState('');
   const [owner,setOwner]=useState(false);const [review,setReview]=useState(null);const [accepted,setAccepted]=useState(false);
   const action=useAction();
   function change(next){setMode(next);setPassword('');setCode('');setReview(null);setAccepted(false);}
   function submit(){action.run(async()=>{
     if(mode==='login'){
       const session=await request('/login','POST',{email:email.trim(),password},null);
+      if(session.mfa_required){setChallenge(session.challenge);setPassword('');setCode('');setMode('mfa');return;}
       const allowed=variant==='trainer'?['owner','trainer','receptionist']:['trainee'];
       if(!allowed.includes(session.user.role)){await request('/logout','POST',undefined,session.token);throw new Error('Open the other Gym Mate app for this account.');}
+      onLogin(session);
+    } else if(mode==='mfa'){
+      const session=await request('/auth/mfa/login','POST',{challenge,code:code.trim()},null);
+      setChallenge('');setCode('');
+      if(variant!=='trainer'){await request('/logout','POST',undefined,session.token);throw new Error('Open the owner and trainer app for this account.');}
       onLogin(session);
     } else if(mode==='register'){
       if(owner&&(!location?.address||!location?.city||location.latitude==null||location.longitude==null))throw new Error('Select a gym location.');
@@ -421,7 +429,7 @@ function Login({ request, variant, onLogin }) {
       onLogin(await request('/auth/invitation/complete','POST',{token:code.trim(),name,password},null));
     }
   });}
-  const titles={login:'Sign in',register:owner?'Register your gym':'Create your account',verify:'Verify email',forgot:'Forgot password',legacy:'Verify existing account',reset:'Reset password',invite:'Accept invitation',inviteComplete:'Set up your account'};
+  const titles={login:'Sign in',mfa:'Verify authenticator',register:owner?'Register your gym':'Create your account',verify:'Verify email',forgot:'Forgot password',legacy:'Verify existing account',reset:'Reset password',invite:'Accept invitation',inviteComplete:'Set up your account'};
   return <Card title={titles[mode]}>
     {mode==='register'&&variant==='trainer'&&<View style={styles.row}>
       <Button label="Trainer account" secondary={owner} onPress={()=>setOwner(false)}/>
@@ -432,6 +440,7 @@ function Login({ request, variant, onLogin }) {
     {['login','register','forgot','legacy'].includes(mode)&&<Field label="Email" value={email} onChangeText={setEmail} autoCapitalize="none" keyboardType="email-address" autoComplete="email"/>}
     {['verify','reset','invite','inviteComplete'].includes(mode)&&<><Text style={styles.body}>Copy the code from your email.</Text>
       <Field label="Email code" value={code} onChangeText={setCode} autoCapitalize="none" autoCorrect={false}/></>}
+    {mode==='mfa'&&<Field label="Authenticator code" value={code} onChangeText={setCode} keyboardType="number-pad"/>}
     {['login','verify','reset','inviteComplete'].includes(mode)&&<Field label={mode==='login'?'Password':'New password (12 characters minimum)'} value={password} onChangeText={setPassword} secureTextEntry/>}
     {mode==='invite'&&review&&<><Text style={styles.label}>{review.gym_name} · {review.role}</Text>
       {!!review.membership&&<Text style={styles.body}>{review.membership.name} · {review.membership.duration_days} days · {review.membership.price}</Text>}
@@ -440,7 +449,7 @@ function Login({ request, variant, onLogin }) {
     {mode==='reset'&&<Text style={styles.body}>If an account exists, reset instructions were sent to its email.</Text>}
     {mode==='verify'&&<Text style={styles.body}>Check your email for the verification code. Set your own password to finish.</Text>}
     <Notice {...action}/>
-    {!(mode==='invite'&&review)&&<Button label={{login:'Sign in',register:'Send verification email',verify:'Verify and continue',forgot:'Send reset instructions',legacy:'Send verification instructions',reset:'Change password',invite:'Review invitation',inviteComplete:'Create account'}[mode]}
+    {!(mode==='invite'&&review)&&<Button label={{login:'Sign in',mfa:'Verify and sign in',register:'Send verification email',verify:'Verify and continue',forgot:'Send reset instructions',legacy:'Send verification instructions',reset:'Change password',invite:'Review invitation',inviteComplete:'Create account'}[mode]}
       disabled={action.busy} onPress={submit}/>}
     {mode==='login'?<>
       <Button label="Create account" secondary onPress={()=>change('register')}/>
@@ -599,6 +608,9 @@ function OwnerDashboard({ request, page, setPage }) {
         {!!member.details && <Text style={styles.body}>{member.details}</Text>}
         {member.role === 'trainee' && <Text style={styles.label}>Trainer · {trainers.find(t => t.id === member.trainer_id)?.name || 'Unassigned'}</Text>}
         {member.role === 'trainee' && member.membership_id && <Text style={styles.body}>{membershipPlans.find(plan => plan.id === member.membership_id)?.name || 'Membership'}{member.membership_start ? ' · ' + member.membership_start : ''}{member.membership_end ? ' to ' + member.membership_end : ''}</Text>}
+        {member.role==='trainee'&&<Text style={[styles.label,{alignSelf:'flex-start',paddingHorizontal:10,paddingVertical:4,borderRadius:8,
+          backgroundColor:member.membership_status==='active'?'#17543E':member.membership_status==='expired'?'#702F37':'#493D59'}]}>
+          {({active:'Active',expired:'Expired',scheduled:'Scheduled',none:'No membership'})[member.membership_status]||'No membership'}</Text>}
         {member.form_id && <Text style={styles.body}>First-login form: {member.form_complete ? 'complete' : 'pending'}</Text>}
         {member.forms?.map(form=><View key={form.id} style={styles.record}>
           <Text style={styles.label}>{form.name} · {form.submitted?'Complete':'Pending'}</Text>
@@ -633,9 +645,9 @@ function MemberEditor({request,member,trainers,memberships,onClose,onSaved,onRem
         {member.role==='trainee'&&enrollments.map(e=><View key={e.id} style={styles.record}>
           <Text style={styles.label}>{e.plan_name} · {e.start_date} to {e.end_date}</Text>
           <Text style={styles.body}>Payment record · {e.payment_status}</Text>
-          <View style={styles.row}>{['unpaid','paid'].map(status=><Button key={status} label={'Mark '+status} secondary disabled={action.busy||e.payment_status===status} onPress={()=>action.run(async()=>{
+          {!e.gateway_payment&&<View style={styles.row}>{['unpaid','paid'].map(status=><Button key={status} label={'Mark '+status} secondary disabled={action.busy||e.payment_status===status} onPress={()=>action.run(async()=>{
             await request('/owner/enrollments/'+e.id+'/payment-status','PUT',{status});await loadEnrollments();
-          },'Payment status recorded.')}/>)}</View></View>)}
+          },'Payment status recorded.')}/>)}</View>}</View>)}
         {member.role==='trainee'&&membershipId&&<Button label="Send membership offer" secondary disabled={action.busy} onPress={()=>Alert.alert('Send membership offer?','The trainee must accept the plan or renewal before it is recorded.',[
           {text:'Cancel',style:'cancel'},{text:'Send',onPress:()=>action.run(async()=>{await request('/owner/members/'+member.id+'/membership-offer','POST',{membership_id:membershipId});},'Offer sent.')}])}/>}
         <Notice {...action}/><Button label="Save changes" disabled={action.busy||!name.trim()} onPress={save}/>
@@ -1470,22 +1482,136 @@ function CustomerAlerts({request}) {
     <Button label="Refresh updates" secondary onPress={()=>action.run(load)}/></Card>;
 }
 
-function MembershipSummary({request}) {
-  const [items,setItems]=useState([]);const [offers,setOffers]=useState([]);const action=useAction();
-  const load=()=>Promise.all([request('/me/membership'),request('/me/membership-offers')]).then(([m,o])=>{setItems(m);setOffers(o);});
-  useEffect(()=>{action.run(load);},[request]);
-  return <Card title="Membership history"><Notice {...action}/>
+function MembershipSummary({request,userId}) {
+  const [items,setItems]=useState([]),[offers,setOffers]=useState([]),[options,setOptions]=useState({plans:[]});
+  const [payments,setPayments]=useState([]),[selected,setSelected]=useState(null);
+  const action=useAction();
+  const storageKey='gymmate.checkout.'+userId;
+  const load=async()=>{
+    const [m,o,p,h]=await Promise.all([request('/me/membership'),request('/me/membership-offers'),
+      request('/me/payment-options'),request('/me/payments')]);
+    setItems(m);setOffers(o);setOptions(p);setPayments(h);
+    const saved=await SecureStore.getItemAsync(storageKey);
+    if(saved){
+      try{const record=JSON.parse(saved);const payment=h.find(x=>x.id===record.id);
+        if(payment&&['applied','abandoned','review','failed','refunded'].includes(payment.state))await SecureStore.deleteItemAsync(storageKey);
+      }catch{}
+    }
+  };
+  useEffect(()=>{
+    action.run(load);
+    const subscription=AppState.addEventListener('change',state=>{if(state==='active')load().catch(()=>{});});
+    const timer=setInterval(()=>{if(AppState.currentState==='active')load().catch(()=>{});},15000);
+    return ()=>{subscription.remove();clearInterval(timer);};
+  },[request,userId]);
+  const pay=plan=>Alert.alert('Confirm membership payment',
+    plan.name+' · '+plan.duration_days+' days · ₹'+Number(plan.price).toFixed(2)+
+    '\nYour new period starts after any remaining membership period.',[
+    {text:'Cancel',style:'cancel'},{text:'Continue to payment',onPress:()=>action.run(async()=>{
+      let saved=null;
+      const raw=await SecureStore.getItemAsync(storageKey);
+      if(raw){try{saved=JSON.parse(raw);}catch{}}
+      if(saved&&saved.planId!==plan.id)throw new Error('Resolve your previous checkout first.');
+      if(!saved){saved={planId:plan.id,key:Date.now().toString(36)+'_'+Math.random().toString(36).slice(2)+'_'+Math.random().toString(36).slice(2)};
+        await SecureStore.setItemAsync(storageKey,JSON.stringify(saved));}
+      let result;
+      try{result=await request('/me/membership/checkout','POST',{membership_id:plan.id,
+        expected_amount_minor:Math.round(Number(plan.price)*100),expected_duration_days:plan.duration_days,request_key:saved.key});}
+      catch(error){if(!saved.id&&[409,422].includes(error.status)){await SecureStore.deleteItemAsync(storageKey);await load();}throw error;}
+      saved.id=result.id;await SecureStore.setItemAsync(storageKey,JSON.stringify(saved));
+      await load();
+      if(result.checkout_url)await Linking.openURL(result.checkout_url);
+    })}]);
+  const abandon=id=>Alert.alert('Close checkout?','We will check for an existing payment first. A late payment may require review.',[
+    {text:'Keep open',style:'cancel'},{text:'Close',onPress:()=>action.run(async()=>{
+      await request('/me/payments/'+id+'/abandon','POST');await load();
+    })}]);
+  return <><Card title="My membership"><Notice {...action}/>
     {offers.map(o=><View key={o.id} style={styles.record}><Text style={styles.label}>Offer from {o.gym_name}</Text>
-      <Text style={styles.body}>{o.quote.name} · {o.quote.price} · {o.quote.duration_days} days</Text>
-      <Text style={styles.body}>{o.quote.benefits}</Text><View style={styles.row}>{[true,false].map(accept=><Button key={String(accept)} label={accept?'Accept offer':'Decline'} secondary={!accept} disabled={action.busy} onPress={()=>action.run(async()=>{
-        await request('/me/membership-offers/'+o.id,'POST',{accept});await load();
-      },accept?'Offer accepted.':'Offer declined.')}/>)}</View></View>)}{!items.length&&<Text style={styles.body}>No membership periods recorded.</Text>}
-    {items.some(i=>i.status==='active')&&<Button label="Cancel current membership" secondary disabled={action.busy} onPress={()=>Alert.alert('Cancel membership?','Your gym association will remain. Contact the gym about any payment arrangements.',[
+      <Text style={styles.body}>{o.quote.name} · {o.quote.duration_days} days · ₹{o.quote.price}</Text>
+      {options.payments_required&&Number(o.quote.price)>0?
+        <Button label="Review payment" disabled={action.busy} onPress={()=>{setSelected(o.membership_id);}}/>:
+        <Button label="Accept offer" disabled={action.busy} onPress={()=>action.run(async()=>{
+          await request('/me/membership-offers/'+o.id,'POST',{accept:true});await load();
+        },'Offer accepted.')}/>}
+      <Button label="Decline offer" secondary disabled={action.busy} onPress={()=>action.run(async()=>{
+        await request('/me/membership-offers/'+o.id,'POST',{accept:false});await load();
+      })}/></View>)}
+    {!items.length&&<Text style={styles.body}>No membership periods recorded.</Text>}
+    {items.map((item,i)=><View key={i} style={styles.record}><Text style={styles.label}>{item.plan_name} · {item.status}</Text>
+      <Text style={styles.body}>{item.start_date} to {item.end_date} · ₹{item.price}</Text></View>)}
+    {items.some(i=>i.status==='active')&&<Button label="Cancel current membership" secondary disabled={action.busy} onPress={()=>Alert.alert('Cancel membership?','Future scheduled periods will also end. Refunds require gym review.',[
       {text:'Keep membership',style:'cancel'},{text:'Cancel membership',style:'destructive',onPress:()=>action.run(async()=>{await request('/me/membership/cancel','POST');await load();},'Membership cancelled.')}
     ])}/>}
-    {items.map((item,i)=><View key={i} style={styles.record}><Text style={styles.label}>{item.plan_name} · {item.status}</Text>
-      <Text style={styles.body}>{item.start_date} to {item.end_date} · {item.price}</Text>
-      {!!item.benefits&&<Text style={styles.body}>{item.benefits}</Text>}</View>)}</Card>;
+  </Card>
+  <Card title="Renew or change plan">
+    {!options.online_enabled&&<Text style={styles.body}>Online checkout is unavailable until your gym connects its payment account.</Text>}
+    {options.plans.map(plan=><View key={plan.id} style={styles.record}>
+      <Text style={styles.label}>{plan.name} · ₹{Number(plan.price).toFixed(2)} · {plan.duration_days} days</Text>
+      {!!plan.benefits&&<Text style={styles.body}>{plan.benefits}</Text>}
+      {Number(plan.price)>0&&<Button label={selected===plan.id?'Confirm plan and pay':'Review and pay'} disabled={!options.online_enabled||action.busy}
+        onPress={()=>{setSelected(plan.id);pay(plan);}}/>}
+    </View>)}
+  </Card>
+  <Card title="Payment history">
+    {!payments.length&&<Text style={styles.body}>No online payments yet.</Text>}
+    {payments.map(p=><View key={p.id} style={styles.record}>
+      <Text style={styles.label}>₹{(p.amount_minor/100).toFixed(2)} · {p.state}</Text>
+      <Text style={styles.body}>Payment reference {p.id}</Text>
+      {!!p.enrollment_id&&<Button label="Share payment receipt" secondary onPress={()=>action.run(async()=>{
+        const r=await request('/me/payments/'+p.id+'/receipt');
+        await Share.share({message:'Gym Mate payment receipt\n'+r.gym+' · '+r.plan+'\nINR '+(r.amount_minor/100).toFixed(2)+'\nReference '+r.reference+' · '+r.status});
+      })}/>}
+      {p.state==='ready'&&<Button label="Close checkout" secondary disabled={action.busy} onPress={()=>abandon(p.id)}/>}
+      {p.state==='review'&&<Text style={styles.body}>Contact your gym for payment review.</Text>}
+    </View>)}
+    <Button label="Refresh payment status" secondary onPress={()=>action.run(load)}/>
+  </Card></>;
+}
+
+function OwnerPayments({request,onSignedOut}) {
+  const [account,setAccount]=useState(null),[payments,setPayments]=useState([]);
+  const [mfa,setMfa]=useState(false),[password,setPassword]=useState(''),[secret,setSecret]=useState(''),[code,setCode]=useState('');
+  const [reviewId,setReviewId]=useState(null);
+  const [linking,setLinking]=useState(false);
+  const action=useAction();
+  const load=()=>Promise.all([request('/owner/payment-account'),request('/owner/payments'),request('/owner/mfa')]).then(([a,p,m])=>{setAccount(a);setPayments(p);setMfa(m.enabled);});
+  useEffect(()=>{action.run(load);},[request]);
+  return <Card title="Gym payments"><Notice {...action}/>
+    {!mfa&&<><Text style={styles.label}>Owner authenticator</Text>
+      <Text style={styles.body}>Set up an authenticator before requesting payment reviews.</Text>
+      {!secret?<><Field label="Confirm your password" value={password} onChangeText={setPassword} secureTextEntry/>
+        <Button label="Set up authenticator" disabled={!password||action.busy} onPress={()=>action.run(async()=>{
+          const r=await request('/owner/mfa/setup','POST',{password});setPassword('');setSecret(r.secret);
+        })}/></>:<><Text style={styles.body}>Enter this secret into your authenticator app. Keep it private.</Text>
+        <Text selectable style={styles.label}>{secret}</Text>
+        <Field label="Authenticator code" value={code} onChangeText={setCode} keyboardType="number-pad"/>
+        <Button label="Confirm and sign out" disabled={action.busy} onPress={()=>action.run(async()=>{
+          await request('/owner/mfa/confirm','POST',{code});setSecret('');setCode('');onSignedOut();
+        })}/></>}
+    </>}
+    <Text style={styles.body}>Payment account · {account?.enabled?'Connected':'Not connected'}</Text>
+    <Text style={styles.body}>Account linking and bank changes are verified by the Gym Mate administrator through Razorpay.</Text>
+    {account?.request_pending?<Text style={styles.body}>Account request pending verification.</Text>:
+      <Button label={account?.enabled?'Request bank account change':'Request account connection'} secondary disabled={!mfa||action.busy}
+        onPress={()=>{setLinking(true);setCode('');setReviewId(null);}}/>}
+    {linking&&<><Field label="Fresh authenticator code" value={code} onChangeText={setCode} keyboardType="number-pad"/>
+      <Button label="Submit account request" disabled={action.busy||code.length!==6} onPress={()=>action.run(async()=>{
+        await request('/owner/payment-account/request','POST',{code});setLinking(false);setCode('');await load();
+      },'Account request submitted.')}/></>}
+    {payments.map(p=><View key={p.id} style={styles.record}>
+      <Text style={styles.label}>{p.trainee_name} · {p.plan_name} · ₹{(p.amount_minor/100).toFixed(2)} · {p.state}</Text>
+      <Text style={styles.body}>Reference {p.reference||p.id}</Text>
+      {p.transfers?.map((t,i)=><Text key={i} style={styles.body}>Transfer · {t.status} · Settlement {t.settlement_status||'pending'}</Text>)}
+      <Button label="Request payment review" secondary disabled={action.busy||!mfa} onPress={()=>{setReviewId(p.id);setLinking(false);setCode('');}}/>
+      {reviewId===p.id&&<><Field label="Fresh authenticator code" value={code} onChangeText={setCode} keyboardType="number-pad"/>
+        <Button label="Submit review request" disabled={action.busy||code.length!==6} onPress={()=>action.run(async()=>{
+          await request('/owner/payments/'+p.id+'/review','POST',{reason:'Owner requested payment review',code});
+          setReviewId(null);setCode('');
+        },'Review requested.')}/></>}
+    </View>)}
+    <Button label="Refresh payments" secondary onPress={()=>action.run(load)}/>
+  </Card>;
 }
 
 function OwnerReports({request}) {
@@ -1628,7 +1754,7 @@ export function GymMate({ variant, apiUrl }) {
     return ()=>{live=false;clearInterval(timer);subscription.remove();};
   },[token,request]);
   const scrollRef=React.useRef(null);
-  const ownerPages=[['home','Dashboard'],['members-hub','Members'],['requests','Requests'],['gym','My gym'],['trainers','Trainers'],['trainees','Trainees'],['profiles','Add member'],['forms','Forms'],['memberships','Memberships'],['ads','Jobs'],['notifications','Notifications'],['reports','Reports'],['product','Gym tools'],['updates','Updates'],['settings','Settings'],['profile','My profile']];
+  const ownerPages=[['home','Dashboard'],['members-hub','Members'],['requests','Requests'],['gym','My gym'],['trainers','Trainers'],['trainees','Trainees'],['profiles','Add member'],['forms','Forms'],['memberships','Memberships'],['payments','Payments'],['ads','Jobs'],['notifications','Notifications'],['reports','Reports'],['product','Gym tools'],['updates','Updates'],['settings','Settings'],['profile','My profile']];
   const trainerPages=[['home','Home'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainees','My trainees'],['plans','Workout and diet management']]:[]),['templates','Plan templates'],['jobs','Find jobs'],['applications','My applications'],['privacy','Privacy and sharing'],['product','Gym tools'],['updates','Updates'],['settings','Settings']];
   const traineePages=[['home','Today'],['profile','My profile'],...(session?.user.gym_id?[['gym','My gym'],['trainer','My trainer'],['assigned','My workout and diet plans']]:[]),['gyms','Find gyms'],['applications','Membership requests'],['workouts','Workout log'],['workout-progress','Workout progress'],['history','Daily progress'],['membership','Membership history'],['messages','Coaching messages'],['product','Gym tools'],['privacy','Privacy and sharing'],['product','Gym tools'],['updates','Updates'],['settings','Settings']];
   const role=session?.user.role;
@@ -1680,7 +1806,7 @@ export function GymMate({ variant, apiUrl }) {
           :(page==='product'||role==='receptionist'&&page==='home')?<ProductTools request={request} role={role} ui={{Card,Button,Field,Notice,useAction,styles}} />
           :page==='home'?<WorkspaceHome user={session.user} request={request} onNavigate={navigate} />
           :page==='profile'?<ProfilePanel user={session.user} request={request} onSaved={user=>setSession(current=>({...current,user}))} onSignOut={doSignOut} signingOut={signOut.busy} />
-          :role==='owner'?(page==='reports'?<OwnerReports request={request}/>:page==='updates'?<CustomerAlerts request={request}/>:page==='settings'?<SettingsPanel request={request} onUnits={setUnits}/>:page==='members-hub'?<>
+          :role==='owner'?(page==='payments'?<OwnerPayments request={request} onSignedOut={()=>setSession(null)}/>:page==='reports'?<OwnerReports request={request}/>:page==='updates'?<CustomerAlerts request={request}/>:page==='settings'?<SettingsPanel request={request} onUnits={setUnits}/>:page==='members-hub'?<>
               <DashboardIntro eyebrow="Owner workspace" title="Members" subtitle="Manage gym profiles and onboarding." />
               <QuickLink symbol="◎" title="Trainers" subtitle="View and manage trainers" onPress={()=>navigate('trainers')} />
               <QuickLink symbol="◎" title="Trainees" subtitle="View and manage trainees" onPress={()=>navigate('trainees')} />
@@ -1698,7 +1824,7 @@ export function GymMate({ variant, apiUrl }) {
           :page==='history'?<History request={request} traineeId={session.user.id} canLog />
           :page==='notifications'?<NotificationsPanel request={request} />
           :page==='updates'?<CustomerAlerts request={request}/>
-          :page==='membership'?<MembershipSummary request={request}/>
+          :page==='membership'?<MembershipSummary request={request} userId={session.user.id}/>
           :page==='privacy'?<PrivacyPanel request={request}/>
           :page==='messages'?<CoachingMessages request={request}/>
           :page==='settings'?<SettingsPanel request={request} onUnits={setUnits}/>
